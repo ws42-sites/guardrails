@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join, posix } from 'node:path';
+import { stripComments } from '../strip-comments.js';
 import type { CheckContext, CheckOutput, Violation } from '../types.js';
 import { globToRegex, isTestFile, listFiles, readText, violation } from '../util.js';
 
@@ -33,7 +34,7 @@ function checkJestSetup(ctx: CheckContext, files: string[]): Violation[] {
   const configs = files.filter((f) => JEST_CONFIGS.test(f));
   const declared: string[] = [];
   for (const c of configs) {
-    const src = readText(ctx.cwd, c);
+    const src = stripComments(readText(ctx.cwd, c));
     for (const m of src.matchAll(/setupFilesAfterEnv['"]?\s*:\s*(\[[^\]]*\]|['"`][^'"`]+['"`])/g))
       for (const s of m[1].matchAll(/['"`]([^'"`]+)['"`]/g)) declared.push(s[1]);
   }
@@ -56,16 +57,17 @@ function checkAssertionSetup(ctx: CheckContext, files: string[]): Violation[] {
   if (!runners.vitest && runners.jest) return checkJestSetup(ctx, files);
   // Mocha and node:test have no equivalent global hook: the rule does not apply rather than guess.
   if (!runners.vitest && runners.other) return [];
-  const configs = files.filter((f) => VITEST_CONFIGS.test(f));
-  const setupFiles: string[] = [];
+  // Per-package configs in a monorepo count too; their setup paths are relative to their own folder.
+  const configs = files.filter((f) => VITEST_CONFIGS.test(posix.basename(f)));
+  const setupFiles: { entry: string; dir: string }[] = [];
   for (const c of configs) {
-    const src = readText(ctx.cwd, c);
+    const src = stripComments(readText(ctx.cwd, c));
     for (const m of src.matchAll(/setupFiles\s*:\s*(\[[^\]]*\]|['"`][^'"`]+['"`])/g))
-      for (const s of m[1].matchAll(/['"`]([^'"`]+)['"`]/g)) setupFiles.push(s[1]);
+      for (const s of m[1].matchAll(/['"`]([^'"`]+)['"`]/g)) setupFiles.push({ entry: s[1], dir: posix.dirname(c) });
   }
-  if (setupFiles.some((s) => s.includes(SETUP_PACKAGE) || s.includes(LEGACY_SETUP_PACKAGE))) return [];
-  for (const s of setupFiles) {
-    const candidates = [s, `${s}.ts`, `${s}.js`].map((p) => posix.normalize(p.replace(/^\.\//, '')));
+  if (setupFiles.some((s) => s.entry.includes(SETUP_PACKAGE) || s.entry.includes(LEGACY_SETUP_PACKAGE))) return [];
+  for (const { entry, dir } of setupFiles) {
+    const candidates = [entry, `${entry}.ts`, `${entry}.js`].map((p) => posix.normalize(posix.join(dir, p.replace(/^\.\//, ''))));
     const hit = candidates.find((p) => existsSync(join(ctx.cwd, p)));
     if (hit && /expect\.hasAssertions\(\s*\)/.test(readText(ctx.cwd, hit))) return [];
   }

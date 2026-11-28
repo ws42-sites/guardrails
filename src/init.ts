@@ -6,7 +6,7 @@ import { detect, type Detection } from './detect.js';
 import { planAssertionSetup } from './init-wire.js';
 import { UNREAD_EXT } from './languages.js';
 import { auditSuite, readSuiteBaseline, toBaseline, writeSuiteBaseline } from './test-suite.js';
-import { listFiles, SKIP_DIRS } from './util.js';
+import { listFiles, SKIP_DIRS, SOURCE_EXT } from './util.js';
 
 const TEMPLATE = join(dirname(fileURLToPath(import.meta.url)), '..', 'template');
 const FILES = ['guardrails.config.json', 'AGENTS.md', 'GEMINI.md', 'CLAUDE.md', '.github/CODEOWNERS', '.github/workflows/guardrails.yml', ...HOOK_FILES(), '.codex/config.toml'];
@@ -114,9 +114,10 @@ export function guessConfig(cwd: string, template: Record<string, unknown>, base
     const lang = UNREAD_EXT[/\.([a-z0-9+]+)$/i.exec(f)?.[1]?.toLowerCase() ?? ''];
     if (lang) present.add(lang);
   }
+  const hasJs = listFiles(cwd).some((f) => SOURCE_EXT.test(f));
   const cfg = { ...template, baseBranch: base, sourceRoots: roots } as Record<string, any>;
   cfg.tiers = { T1, T2: roots.map((r) => `${r}/lib`).filter(has).map((r) => `${r}/**`), T3: roots.map((r) => `${r}/**`) };
-  cfg.architecture = { ...cfg.architecture, entries: entries.length ? entries : cfg.architecture.entries };
+  cfg.architecture = { ...cfg.architecture, entries: entries.length ? entries : hasJs ? cfg.architecture.entries : [] };
   cfg.tests = { globs: detection.testGlobs, ...(detection.testCommand ? { command: detection.testCommand } : {}) };
   if (present.size) cfg.coverage = { acknowledged: [...present] };
   return cfg;
@@ -126,6 +127,7 @@ export function init(opts: InitOptions): InitResult {
   const files0 = listFiles(opts.cwd);
   const detection = detect(opts.cwd, files0);
   // An unknown owner stays @OWNER on purpose: CFG-2 flags it with the exact fix instead of guessing a stranger.
+  // The git remote is only a suggestion (see detection.ownerSuggestion), never accepted here.
   const owner = opts.owner ?? detection.owner ?? '@OWNER';
   const base = opts.base ?? detection.baseBranch;
   const dry = !!opts.dryRun;
@@ -153,7 +155,10 @@ export function init(opts: InitOptions): InitResult {
         if (next === null) { skipped.push(f); continue; }
         body = next;
       } else if (f.endsWith('CODEOWNERS')) {
-        const next = mergeCodeowners(readFileSync(dest, 'utf8'), body);
+        // A rerun with --owner must be able to finish a placeholder left by the first run, or the printed fix does nothing.
+        const current = readFileSync(dest, 'utf8');
+        const filled = opts.owner ? current.replace(/^(?!\s*#).*$/gm, (line) => line.replace(/@OWNER\b/g, opts.owner as string)) : current;
+        const next = mergeCodeowners(filled, body) ?? (filled === current ? null : filled);
         if (next === null) { skipped.push(f); continue; }
         body = next;
       } else if (!HOOK_FILES().includes(f)) {

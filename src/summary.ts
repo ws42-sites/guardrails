@@ -22,16 +22,25 @@ export function describeDetection(d: Detection): string[] {
     `Test runner: ${d.jsRunner ? RUNNER_NAME[d.jsRunner] : 'none found'}${why('jsRunner')}`,
     `Source folders: ${d.sourceRoots.join(', ')}${why('sourceRoots')}`,
     `Base branch: ${d.baseBranch}${why('baseBranch')}`,
-    `Owner: ${d.owner ?? 'unknown (will use @OWNER until you set one)'}${why('owner')}`,
+    d.owner || !d.ownerSuggestion
+      ? `Owner: ${d.owner ?? 'unknown (will use @OWNER until you set one)'}${why('owner')}`
+      : `Owner not set; suggested ${d.ownerSuggestion} (from git remote). Run guardrails init --owner ${d.ownerSuggestion} to confirm.`,
   ];
 }
 
 const metric = (r: Report, name: string) => r.metrics.find((m) => m.name === name);
 
+/** A crashed checker names a command line and temp paths in its message; say what it means for a person instead. */
+function gapText(f: Finding): string {
+  if (f.file === '(knip)') return 'Unused-file check (ARCH-3) could not run; re-run with --no-knip to skip it.';
+  const crashed = /^\((.+)\)$/.exec(f.file)?.[1];
+  return crashed && f.message.includes('crashed') ? `The ${crashed} check could not run, so part of the project was not checked.` : f.message;
+}
+
 /** The plain fix for one blocking finding: a stated remedy wins, then the rule's own one-line fix. */
-function remedyFor(f: Finding, remedies: string[]): string {
+function remedyFor(f: Finding, remedies: string[], suggestion: string | null): string {
   if (f.rule === 'TEST-9' && remedies.length) return remedies[0];
-  if (f.rule === 'CFG-2' && f.message.includes('@OWNER placeholder')) return 'Put your GitHub handle in .github/CODEOWNERS (or run guardrails init --owner @you).';
+  if (f.rule === 'CFG-2' && f.message.includes('@OWNER placeholder')) return `Put your GitHub handle in .github/CODEOWNERS (or run guardrails init --owner ${suggestion ?? '@you'}).`;
   return ruleInfo(f.rule)?.fix ?? f.message;
 }
 
@@ -50,13 +59,13 @@ export function summarize(report: Report, detection: Detection | undefined, opts
   lines.push(`- ${specs ? `${specs.value} spec${specs.value === 1 ? '' : 's'} defined (${specs.detail})` : 'no specs defined yet: add them to guardrails.config.json'}.`);
   lines.push(`- Checks that ran: ${opts.groups.join(', ')}.`);
 
-  const gaps = live.filter((f) => f.rule === 'CHECK-1').map((f) => `- ${f.message}`);
+  const gaps = live.filter((f) => f.rule === 'CHECK-1').map((f) => `- ${gapText(f)}`);
   const runner = detection?.jsRunner;
   if (runner === 'mocha' || runner === 'node') gaps.push(`- The rule that every test must assert (TEST-9) does not apply to ${RUNNER_NAME[runner]}.`);
   lines.push('', 'What is NOT protected', ...(gaps.length ? gaps : ['- Nothing known.']));
 
   const blocking = live.filter((f) => f.mode === 'block');
-  const fixes = [...new Set(blocking.map((f) => remedyFor(f, remedies)))];
+  const fixes = [...new Set(blocking.map((f) => remedyFor(f, remedies, detection?.owner ? null : detection?.ownerSuggestion ?? null)))];
   const warnings = live.filter((f) => f.mode === 'warn' && f.rule !== 'CHECK-1').length;
   if (warnings) lines.push('', `${warnings} other warning${warnings === 1 ? '' : 's'}: run "guardrails check" to see them.`);
   lines.push('', report.ok ? 'Ready: commit these files.' : `To finish: ${fixes.join(' ')}`);

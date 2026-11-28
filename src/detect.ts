@@ -14,6 +14,8 @@ export interface Detection {
   sourceRoots: string[];
   baseBranch: string;
   owner: string | null;
+  /** Guessed from the git remote. Never used automatically: a fork or someone else's org would clear CFG-2 for the wrong party. */
+  ownerSuggestion: string | null;
   unreadLanguages: string[];
   /** For each decided field, where the answer came from, so init can explain itself. */
   evidence: Record<string, string>;
@@ -171,19 +173,18 @@ function detectBase(cwd: string): { branch: string; evidence: string } {
   return { branch: 'main', evidence: 'default' };
 }
 
-function detectOwner(cwd: string): { owner: string | null; evidence: string | null } {
+function detectOwner(cwd: string): { owner: string | null; evidence: string | null; suggestion: string | null } {
   for (const f of ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS']) {
     const text = read(cwd, f);
     if (text === null) continue;
     for (const line of text.replace(/\r/g, '').split('\n')) {
       const owner = /^\*\s+(\S+)/.exec(line)?.[1];
-      if (owner && owner.toUpperCase() !== '@OWNER') return { owner, evidence: `${f} '*' line` };
+      if (owner && owner.toUpperCase() !== '@OWNER') return { owner, evidence: `${f} '*' line`, suggestion: null };
     }
   }
   const url = tryGit(cwd, ['remote', 'get-url', 'origin']);
   const m = url ? /(?:github|gitlab)\.com[:/]([^/\s:]+)\//i.exec(url) : null;
-  if (m?.[1]) return { owner: `@${m[1]}`, evidence: 'git remote origin' };
-  return { owner: null, evidence: null };
+  return { owner: null, evidence: null, suggestion: m?.[1] ? `@${m[1]}` : null };
 }
 
 /** Static look at a repo's stack, so init can fill the config instead of asking. */
@@ -253,6 +254,7 @@ export function detect(cwd: string, files: string[] = listFiles(cwd)): Detection
   evidence.baseBranch = base.evidence;
   const owner = detectOwner(cwd);
   if (owner.evidence) evidence.owner = owner.evidence;
+  if (owner.suggestion) evidence.ownerSuggestion = 'git remote origin';
 
   return {
     stacks,
@@ -263,6 +265,7 @@ export function detect(cwd: string, files: string[] = listFiles(cwd)): Detection
     sourceRoots,
     baseBranch: base.branch,
     owner: owner.owner,
+    ownerSuggestion: owner.suggestion,
     unreadLanguages: stacks.flatMap((s) => UNREAD[s] ?? []),
     evidence,
   };

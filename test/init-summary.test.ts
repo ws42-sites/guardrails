@@ -35,7 +35,7 @@ it('REPORT-01 the first-run summary says what is protected, what is not and that
     '- Checks that ran: docs, architecture, tests.',
     '',
     'What is NOT protected',
-    expect.stringMatching(/^- 1 Python files are not protected/),
+    expect.stringMatching(/^- 1 Python file is not protected/),
     '',
     'Ready: commit these files.',
   ]);
@@ -70,7 +70,7 @@ it('INIT-03 a repo with no owner and no remote keeps @OWNER and the summary says
 // Each row: the repo, the one config file expected to change (or null), text it must then contain, and the manual step it must report.
 const WIRING: [string, Record<string, string>, string | null, string[], string[]][] = [
   ['appends to the only setupFiles array', vitestRepo("export default { test: { setupFiles: ['./other.ts'] } };\n"), 'vitest.config.ts', ["['./other.ts', './vitest.setup.ts']"], []],
-  ['leaves a config with two test blocks alone', vitestRepo('export default { test: {}, projects: [{ test: {} }] };\n'), null, [], [`Add '${SETUP_ENTRY}' to test.setupFiles in vitest.config.ts.`]],
+  ['leaves a config with two test blocks alone', vitestRepo('export default { test: {}, projects: [{ test: {} }] };\n'), null, [], [`Add '${SETUP_ENTRY}' to test.setupFiles in vitest.config.ts (init wrote vitest.setup.ts).`]],
   ['edits the only module.exports object of a Jest config', {
     'package.json': pkg({ devDependencies: { jest: '^29.0.0' } }),
     'jest.config.js': "module.exports = { testEnvironment: 'node' };\n",
@@ -78,13 +78,13 @@ const WIRING: [string, Record<string, string>, string | null, string[], string[]
   }, 'jest.config.js', ["setupFilesAfterEnv: ['<rootDir>/jest.setup.js']"], []],
   ['reports a Jest config it cannot place an entry in', {
     'package.json': pkg({ devDependencies: { jest: '^29.0.0' } }),
-    'jest.config.js': 'const config = {};\nmodule.exports = config;\n',
+    'jest.config.js': 'module.exports = makeConfig();\n',
     'src/a.test.js': "test('x', () => { expect(1).toBe(1); });\n",
-  }, null, [], ["Add '<rootDir>/jest.setup.js' to setupFilesAfterEnv in jest.config.js."]],
+  }, null, [], ["Add '<rootDir>/jest.setup.js' to setupFilesAfterEnv in jest.config.js (init wrote jest.setup.js)."]],
   ['adds Jest setup to package.json when there is no Jest config', {
     'package.json': pkg({ devDependencies: { jest: '^29.0.0' } }),
     'src/a.test.js': "test('x', () => { expect(1).toBe(1); });\n",
-  }, 'package.json', ['"setupFilesAfterEnv": [\n      "<rootDir>/jest.setup.js"'], []],
+  }, 'package.json', ['"jest": { "setupFilesAfterEnv": ["<rootDir>/jest.setup.js"] }'], []],
   ['changes no test config for Mocha', { 'package.json': pkg({ devDependencies: { mocha: '^10.0.0' } }), 'src/a.test.js': "it('x', () => {});\n" }, null, [], []],
   ['changes no test config and says so when tests have no runner', { 'package.json': pkg({}), 'src/a.test.js': "it('x', () => {});\n" }, null, [], [expect.stringMatching(/^No test runner found/) as unknown as string]],
 ];

@@ -46,7 +46,7 @@ export function checkLanguages(ctx: CheckContext, files = listFiles(ctx.cwd)): C
     // Ropeline reading the tests wins over an acknowledgement: it is the more accurate message.
     const owned = !bridged.has(lang) && acknowledged.has(lang.toLowerCase());
     const message = owned
-      ? `${fs.length} ${lang} files are not protected: Guardrails' code rules read JavaScript and TypeScript only (acknowledged in coverage.acknowledged).`
+      ? `${count} ${fs.length === 1 ? 'is' : 'are'} not protected: Guardrails' code rules read JavaScript and TypeScript only (acknowledged in coverage.acknowledged).`
       : bridged.has(lang)
       ? `${count}: their tests are checked through ropeline, but the code rules read JavaScript and TypeScript only (mostly ${top}).`
       : read

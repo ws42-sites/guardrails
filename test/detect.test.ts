@@ -83,10 +83,10 @@ describe('INIT-02 detect reads the stack, runner and source folders without runn
     expect(detect(r.dir, Object.keys(files))).toMatchObject(expected);
   });
 
-  const gitCases: [string, Record<string, string>, (dir: string) => void, { owner: string | null; baseBranch: string }][] = [
+  const gitCases: [string, Record<string, string>, (dir: string) => void, { owner: string | null; ownerSuggestion?: string | null; baseBranch: string }][] = [
     ['owner from the star line of CODEOWNERS, base main', { '.github/CODEOWNERS': '# owners\n/src/ @dev\n* @team @other\n' }, () => {}, { owner: '@team', baseBranch: 'main' }],
-    ['owner from a github ssh remote', {}, (d) => gitIn(d, 'remote', 'add', 'origin', 'git@github.com:acme/widgets.git'), { owner: '@acme', baseBranch: 'main' }],
-    ['placeholder owner is ignored in favour of a gitlab https remote', { CODEOWNERS: '* @OWNER\n' }, (d) => gitIn(d, 'remote', 'add', 'origin', 'https://gitlab.com/grp/proj.git'), { owner: '@grp', baseBranch: 'main' }],
+    ['a github ssh remote is only a suggestion, never the owner', {}, (d) => gitIn(d, 'remote', 'add', 'origin', 'git@github.com:acme/widgets.git'), { owner: null, ownerSuggestion: '@acme', baseBranch: 'main' }],
+    ['placeholder owner is ignored and a gitlab https remote is only suggested', { CODEOWNERS: '* @OWNER\n' }, (d) => gitIn(d, 'remote', 'add', 'origin', 'https://gitlab.com/grp/proj.git'), { owner: null, ownerSuggestion: '@grp', baseBranch: 'main' }],
     ['no owner anywhere', {}, () => {}, { owner: null, baseBranch: 'main' }],
     [
       'base branch from the remote HEAD',

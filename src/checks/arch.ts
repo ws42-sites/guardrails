@@ -138,9 +138,12 @@ function newDeps(ctx: CheckContext): { v: Violation[]; added: string[]; check: s
 }
 
 /** ARCH-3: modules unreachable from production entries, via knip --production. */
-function knipUnused(ctx: CheckContext): { v: Violation[]; error?: string } {
+function knipUnused(ctx: CheckContext, files: string[]): { v: Violation[]; error?: string } {
   const cfg = ctx.config;
   if (!cfg.architecture.entries.length) return { v: [] };
+  // No package.json or no file under an entry glob means knip has nothing to follow; spawning it would only report a crash.
+  // An empty list means the caller did not enumerate the repo, so only a real listing can show that there is nothing to follow.
+  if (files.length && (!files.includes('package.json') || !cfg.architecture.entries.some((e) => files.some((f) => globToRegex(e).test(f))))) return { v: [] };
   const tmp = mkdtempSync(join(tmpdir(), 'guardrails-knip-'));
   const conf = join(tmp, 'knip.json');
   const project = cfg.sourceRoots.map((r) => (r.includes('*') ? `${r}!` : `${r.replace(/\/$/, '')}/**/*.{ts,tsx,js,jsx,mjs}!`));
@@ -176,7 +179,7 @@ export async function checkArch(ctx: CheckContext, files = listFiles(ctx.cwd)): 
   violations.push(...reg.v);
   metrics.push(...reg.metrics);
   if (ctx.options.knip) {
-    const k = knipUnused(ctx);
+    const k = knipUnused(ctx, files);
     violations.push(...k.v);
     if (k.error) metrics.push({ name: 'knip', value: 'error', detail: k.error });
   }
