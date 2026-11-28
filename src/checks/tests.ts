@@ -6,6 +6,7 @@ import {
   mergeBase, readText, showAt, tierOf, violation,
 } from '../util.js';
 import { ruleInfo } from '../rules.js';
+import { TAG_HINT, readBridged, readBridgedAt, type Bridged } from '../ropeline.js';
 import { LEGACY_LABELS, hasLabel } from '../labels.js';
 
 export interface SpecRow {
@@ -18,6 +19,14 @@ export interface SpecRow {
 export interface TestIndex {
   byFile: Record<string, TestCase[]>;
   parseErrors: Record<string, string>;
+  /** Rust, Python and Go test files read through ropeline, with their language. */
+  bridged?: Record<string, Bridged>;
+  /** Bridged files whose counts may be short, with why. */
+  partial?: Record<string, string>;
+  /** Bridged candidates ropeline never read; their base versions are not compared. */
+  bridgeUnread?: string[];
+  /** Why ropeline could not read the tests (reported by CHECK-1). */
+  bridgeError?: string;
 }
 
 export function indexTests(ctx: CheckContext, files = listFiles(ctx.cwd)): TestIndex {
@@ -28,7 +37,10 @@ export function indexTests(ctx: CheckContext, files = listFiles(ctx.cwd)): TestI
     byFile[f] = inv.tests;
     if (inv.parseError) parseErrors[f] = inv.parseError;
   }
-  return { byFile, parseErrors };
+  const bridged = readBridged(ctx.cwd, ctx.config, files);
+  if (bridged && 'error' in bridged) return { byFile, parseErrors, bridgeError: bridged.error };
+  if (bridged) Object.assign(byFile, bridged.byFile);
+  return { byFile, parseErrors, ...(bridged ? { bridged: bridged.language, partial: bridged.partial, bridgeUnread: bridged.unread } : {}) };
 }
 
 export function specMatrix(ctx: CheckContext, index = indexTests(ctx)): SpecRow[] {
@@ -65,6 +77,13 @@ export function checkTests(ctx: CheckContext, files = listFiles(ctx.cwd)): Check
 
   for (const [file, err] of Object.entries(index.parseErrors))
     v.push(violation('TEST-1', file, `could not parse test file: ${err}`, 'parse'));
+  // A grammar that recovered still found tests, so a partial read warns instead of blocking.
+  for (const [file, why] of Object.entries(index.partial ?? {})) {
+    const x = violation('TEST-1', file, `read only partly: ${why}, so its test counts may be short.`, 'partial');
+    x.maxMode = 'warn';
+    v.push(x);
+  }
+  if (index.bridgeError) metrics.push({ name: 'ropeline', value: 'error', detail: index.bridgeError });
 
   let total = 0;
   for (const [file, tests] of Object.entries(index.byFile)) {
@@ -73,22 +92,32 @@ export function checkTests(ctx: CheckContext, files = listFiles(ctx.cwd)): Check
       if (t.malformedId) {
         v.push(violation('TEST-1', file, `"${t.title}": "${t.malformedId}" does not match ${cfg.specs.idPattern}.`, `malformed:${t.title}`, t.line));
       } else if (!t.specId) {
-        const x = violation('TEST-1', file, `"${t.title}" has no spec ID. Start the title (or its describe) with an ID from guardrails.config.json specs.items, e.g. "REVIEW-03 ...".`, `missing:${t.title}`, t.line);
+        const lang = index.bridged?.[file];
+        const hint = lang ? `${TAG_HINT[lang]}, using an ID from guardrails.config.json specs.items.` : 'Start the title (or its describe) with an ID from guardrails.config.json specs.items, e.g. "REVIEW-03 ...".';
+        const x = violation('TEST-1', file, `"${t.title}" has no spec ID. ${hint}`, `missing:${t.title}`, t.line);
         x.maxMode = 'warn';
         v.push(x);
       } else if (!specs[t.specId]) {
         v.push(violation('TEST-1', file, `"${t.title}" uses ${t.specId}, which is not in specs.items. Add the behaviour to the spec block first (a code owner reviews it).`, `unknown:${t.specId}:${t.title}`, t.line));
       }
     }
+    const lang = index.bridged?.[file];
+    // A Go test that only runs t.Run subtests asserts through them, so it is not weak.
+    const parents = new Set(tests.filter((t) => tests.some((c) => c.title.startsWith(`${t.title}/`) || c.title.startsWith(`${t.title}::`))));
     for (const t of tests) {
-      const weak = weakness(t);
+      // Other languages' matcher names mean nothing to the JS heuristics; only "no assertion at all" carries over.
+      const weak = lang ? (t.expects === 0 && !parents.has(t) ? 'no assertions found. Assert the observable result.' : null) : weakness(t);
       if (weak) v.push(violation('TEST-5W', file, `"${t.title}": ${weak}`, `weak:${t.title}`, t.line));
     }
+    // Rust keeps unit tests inside product files, so the test-file cap applies only under tests/.
+    if (lang === 'rust' && !file.split('/').includes('tests')) continue;
     const n = lineCount(readText(ctx.cwd, file));
     if (n > cfg.tests.maxFileLines)
       v.push(violation('TEST-4', file, `${n} lines (cap ${cfg.tests.maxFileLines}). Split by behaviour or use it.each.`, 'size'));
   }
   metrics.push({ name: 'tests', value: total });
+  const viaRopeline = Object.entries(index.bridged ?? {}).reduce<Record<string, number>>((n, [f, lang]) => ({ ...n, [lang]: (n[lang] ?? 0) + (index.byFile[f]?.length ?? 0) }), {});
+  if (Object.keys(viaRopeline).length) metrics.push({ name: 'tests.ropeline', value: Object.values(viaRopeline).reduce((a, b) => a + b, 0), detail: Object.entries(viaRopeline).map(([l, n]) => `${l} ${n}`).join(', ') });
 
   const matrix = specMatrix(ctx, index);
   for (const row of matrix) {
@@ -146,7 +175,19 @@ function diffChecks(ctx: CheckContext, index: TestIndex, v: Violation[], metrics
     const src = showAt(ctx.cwd, mb, f);
     if (src) baseTests[f] = inventory(src, cfg.specs.idPattern, f).tests;
   }
+  // Compare bridged tests only when head could read them too, or every one would look deleted.
+  const bridgedBase = index.bridgeError ? null : readBridgedAt(ctx.cwd, cfg, mb);
+  if (bridgedBase && 'error' in bridgedBase) metrics.push({ name: 'ropeline', value: 'error', detail: bridgedBase.error });
+  else if (bridgedBase) {
+    // A file head could not read (it grew past the size cap, say) would otherwise look emptied.
+    const unreadNow = new Set(index.bridgeUnread ?? []);
+    for (const [f, ts] of Object.entries(bridgedBase.byFile)) if (!unreadNow.has(f)) baseTests[f] = ts;
+  }
+  const bridgedFiles = new Set(Object.keys(bridgedBase && !('error' in bridgedBase) ? bridgedBase.language : {}));
   const headTitles = new Set(Object.values(index.byFile).flat().map((t) => t.title));
+  // Python, Rust and Go names are often generic (test_init), so a bridged test counts as moved only
+  // if a test with the same title and the same source exists elsewhere.
+  const headKeys = new Set(Object.values(index.byFile).flat().map((t) => `${t.title}\0${t.hash}`));
   const deleted: string[] = [];
   let baseCount = 0;
   for (const [file, tests] of Object.entries(baseTests)) {
@@ -158,11 +199,13 @@ function diffChecks(ctx: CheckContext, index: TestIndex, v: Violation[], metrics
       nth.set(bt.title, n + 1);
       const ht = head.filter((x) => x.title === bt.title)[n];
       if (!ht) {
-        if (!headTitles.has(bt.title)) deleted.push(`${file}: ${bt.title}`);
+        const moved = bridgedFiles.has(file) ? headKeys.has(`${bt.title}\0${bt.hash}`) : headTitles.has(bt.title);
+        if (!moved) deleted.push(`${file}: ${bt.title}`);
         continue;
       }
       if (ht.expects < bt.expects) {
-        v.push(violation('TEST-7', file, `"${bt.title}" lost ${bt.expects - ht.expects} expect() call(s). Restore them.`, `expects:${bt.title}`, ht.line));
+        const what = index.bridged?.[file] ? 'assertion(s)' : 'expect() call(s)';
+        v.push(violation('TEST-7', file, `"${bt.title}" lost ${bt.expects - ht.expects} ${what}. Restore them.`, `expects:${bt.title}`, ht.line));
         continue;
       }
       const strength = (ms: string[]) => ms.reduce((s, m) => s + (MATCHER_STRENGTH[matcherName(m)] ?? 2), 0);
