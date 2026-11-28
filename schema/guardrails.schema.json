@@ -1405,6 +1405,20 @@
           "type": "string",
           "default": ".guardrails/flags.json"
         },
+        "coverage": {
+          "type": "object",
+          "properties": {
+            "acknowledged": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            }
+          },
+          "additionalProperties": false,
+          "default": {}
+        },
         "labels": {
           "type": "object",
           "properties": {
