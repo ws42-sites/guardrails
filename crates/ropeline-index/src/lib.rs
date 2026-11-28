@@ -31,6 +31,7 @@ mod projection;
 mod query;
 mod repo;
 mod retention;
+mod test_files;
 
 pub use cache::{CachedAnalysis, Lookup, cached_git_analyses, cached_git_analyses_in};
 pub use clock::{Clock, MonotonicClock};
@@ -46,3 +47,4 @@ pub use projection::{architecture_graph, guidepost_graph};
 pub use query::{Snapshot, latest, search, traverse};
 pub use repo::{RepoOptions, index_repo, index_repo_in};
 pub use retention::{prune_snapshots, snapshot_for_revision};
+pub use test_files::{TestFile, TestInventory, read_tests, test_language};

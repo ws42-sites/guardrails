@@ -1,4 +1,4 @@
-//! Command-line parsing, by hand: one subcommand and three options do not earn a parser
+//! Command-line parsing, by hand: two subcommands and three options do not earn a parser
 //! dependency. Arguments stay `OsString` so a folder whose name is not UTF-8 still works.
 
 use std::ffi::{OsStr, OsString};
@@ -9,6 +9,13 @@ pub enum Command {
     Help,
     Version,
     Map(MapArgs),
+    Tests(TestsArgs),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TestsArgs {
+    pub folder: PathBuf,
+    pub pretty: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -37,6 +44,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, UsageError> {
         Some("-h" | "--help" | "help") => Ok(Command::Help),
         Some("-V" | "--version") => Ok(Command::Version),
         Some("map") => parse_map(rest),
+        Some("tests") => parse_tests(rest),
         _ => Err(usage(format!(
             "unknown command '{}'",
             first.to_string_lossy()
@@ -88,6 +96,36 @@ fn parse_map(args: &[OsString]) -> Result<Command, UsageError> {
         database,
         pretty,
     }))
+}
+
+fn parse_tests(args: &[OsString]) -> Result<Command, UsageError> {
+    let mut folder: Option<PathBuf> = None;
+    let mut pretty = false;
+    let mut options_done = false;
+    for arg in args {
+        let text = arg.to_str();
+        let is_option = !options_done && arg.as_encoded_bytes().first() == Some(&b'-');
+        if !is_option || text == Some("-") {
+            if folder.is_some() {
+                return Err(usage(format!(
+                    "tests takes one folder; unexpected '{}'",
+                    arg.to_string_lossy()
+                )));
+            }
+            folder = Some(PathBuf::from(arg));
+            continue;
+        }
+        match text {
+            Some("--") => options_done = true,
+            Some("-h" | "--help") => return Ok(Command::Help),
+            Some("--pretty") => pretty = true,
+            _ => {
+                return Err(usage(format!("unknown option '{}'", arg.to_string_lossy())));
+            }
+        }
+    }
+    let folder = folder.ok_or_else(|| usage("tests needs a folder"))?;
+    Ok(Command::Tests(TestsArgs { folder, pretty }))
 }
 
 fn set_database(database: &mut Option<PathBuf>, value: &OsStr) -> Result<(), UsageError> {
@@ -156,8 +194,26 @@ mod tests {
     }
 
     #[test]
+    fn tests_takes_a_folder_and_an_optional_pretty_flag() {
+        let plain = TestsArgs {
+            folder: PathBuf::from("."),
+            pretty: false,
+        };
+        assert_eq!(parsed(&["tests", "."]), Ok(Command::Tests(plain)));
+        let pretty = TestsArgs {
+            folder: PathBuf::from("--src"),
+            pretty: true,
+        };
+        assert_eq!(
+            parsed(&["tests", "--pretty", "--", "--src"]),
+            Ok(Command::Tests(pretty))
+        );
+        assert_eq!(parsed(&["tests", "--help"]), Ok(Command::Help));
+    }
+
+    #[test]
     fn malformed_command_lines_are_refused_with_a_reason() {
-        let cases: [(&[&str], &str); 9] = [
+        let cases: [(&[&str], &str); 12] = [
             (&[], "no command given"),
             (&["index", "."], "unknown command 'index'"),
             (&["map"], "map needs a folder"),
@@ -170,6 +226,12 @@ mod tests {
                 "--db given more than once",
             ),
             (&["map", "-g", "."], "unknown option '-g'"),
+            (&["tests"], "tests needs a folder"),
+            (
+                &["tests", "a", "b"],
+                "tests takes one folder; unexpected 'b'",
+            ),
+            (&["tests", ".", "--graph"], "unknown option '--graph'"),
         ];
         for (args, message) in cases {
             assert_eq!(parsed(args), Err(UsageError(message.into())), "{args:?}");
