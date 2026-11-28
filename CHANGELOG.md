@@ -6,6 +6,7 @@ Version: 0.7.0 · Date: 2026-11-21
 ## [Unreleased]
 
 ### Fixed
+- ARCH-8 used to report `duplication: error` whenever new code had no copies, because jscpd writes no report in that case. It now reports `duplication.newCode: 0%`, and only a failed jscpd exit counts as an error.
 - File listing skips generated directories (`node_modules`, `dist`, and the rest of the skip list) even when `git ls-files` would show them. `guardrails init` creates `.gitignore`, or appends the missing lines. A fresh install no longer baselines dependency files or fails TEST-9 because of them.
 
 ### Changed

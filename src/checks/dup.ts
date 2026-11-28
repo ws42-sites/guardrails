@@ -36,8 +36,9 @@ export function checkDuplication(ctx: CheckContext, files: string[]): CheckOutpu
       ctx.cwd,
     );
     const report = join(out, 'jscpd-report.json');
-    if (!existsSync(report)) return { violations: [], metrics: [{ name: 'duplication', value: 'error', detail: r.stderr.split('\n')[0] }] };
-    const clones = (JSON.parse(readFileSync(report, 'utf8')) as { duplicates: Clone[] }).duplicates;
+    // jscpd writes no report when it finds no clones, so only a failed exit means it crashed.
+    if (!existsSync(report) && r.code !== 0) return { violations: [], metrics: [{ name: 'duplication', value: 'error', detail: r.stderr.split('\n')[0] }] };
+    const clones = existsSync(report) ? (JSON.parse(readFileSync(report, 'utf8')) as { duplicates: Clone[] }).duplicates : [];
     const rel = (n: string) => relative(ctx.cwd, resolve(ctx.cwd, n)).split('\\').join('/');
     const dup = new Map<string, Set<number>>();
     const pairs = new Map<string, string>();
