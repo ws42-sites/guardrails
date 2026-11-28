@@ -6,7 +6,8 @@ import { parseArgs } from 'node:util';
 import { spawnSync } from 'node:child_process';
 import { run } from './runner.js';
 import { toJson, toMarkdown, toText } from './report.js';
-import { init, initRunbook } from './init.js';
+import { init, initRunbook, type InitNotes } from './init.js';
+import { describeDetection, doctor, finishInit } from './summary.js';
 import { secretsCheck, smoke } from './runbook-cmds.js';
 import { affectedTests } from './affected.js';
 import { auditSuite, byKind, ratchetSuite, readSuiteBaseline, regressions, suiteMarkdown, toBaseline, writeSuiteBaseline } from './test-suite.js';
@@ -33,7 +34,8 @@ import { listFiles } from './util.js';
 const HELP = `guardrails <command> [options]
 
 Commands
-  init                 Scaffold guardrails.config.json, AGENTS.md (+ pointers), CODEOWNERS, CI workflow
+  init [--dry-run] [--no-check]   One command setup: detect the stack, write config, agent files, CODEOWNERS, CI and test setup, record the baseline, run the checks and print what is and is not protected. --dry-run only shows what it would do
+  doctor               Run every check on the repo and explain what is and is not protected. Writes nothing; always exits 0
   check-links <dir> [--require-contact]   Check built HTML references; exit 1 for broken links, 2 for bad usage
   smoke --url <u> [--sitemap] [paths]   Read-only GET of each path (default /); fails on a status >= 400. SMOKE_URL overrides --url
   secrets-check --require A,B -- <list cmd>   Fails unless every name appears in the provider's list output (never printed)
@@ -110,7 +112,7 @@ function parseCliArgs() {
       out: { type: 'string' }, check: { type: 'boolean' }, 'base-url': { type: 'string' }, ids: { type: 'string' }, 'only-enforced': { type: 'boolean' },
       sitemap: { type: 'boolean' }, 'require-contact': { type: 'boolean' },
       base: { type: 'string' }, labels: { type: 'string' }, 'clock-shift': { type: 'boolean' }, mutation: { type: 'boolean' },
-      'no-knip': { type: 'boolean' }, only: { type: 'string' }, format: { type: 'string' }, cwd: { type: 'string' },
+      'no-knip': { type: 'boolean' }, 'no-check': { type: 'boolean' }, only: { type: 'string' }, format: { type: 'string' }, cwd: { type: 'string' },
       owner: { type: 'string' }, force: { type: 'boolean' }, verbose: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
       lines: { type: 'string' }, file: { type: 'string' }, mutate: { type: 'string' },
       'fails-on-base': { type: 'boolean' }, specs: { type: 'string' }, agent: { type: 'string' }, dir: { type: 'string' },
@@ -132,7 +134,7 @@ async function main(): Promise<number> {
   if (cmd !== 'labels' && SUBCOMMANDS[cmd] && arg && !SUBCOMMANDS[cmd].includes(arg)) return usageError(`Unknown ${cmd} subcommand: ${arg}.`, cmd);
   const variadic = ['smoke', 'secrets-check', 'flag', 'ledger', 'journeys', 'labels'];
   if (!variadic.includes(cmd) && rest.length) return usageError(`Unexpected argument: ${rest[0]}.`, cmd);
-  const noArguments = ['affected', 'check-tests', 'shard', 'check', 'report', 'review', 'baseline', 'specs', 'evaluate', 'mutants', 'hook-guard', 'holdout'];
+  const noArguments = ['doctor', 'affected', 'check-tests', 'shard', 'check', 'report', 'review', 'baseline', 'specs', 'evaluate', 'mutants', 'hook-guard', 'holdout'];
   if (noArguments.includes(cmd) && arg) return usageError(`Unexpected argument: ${arg}.`, cmd);
   if (['provenance', 'ledger', 'feedback', 'telemetry'].includes(cmd) && !arg) return usageError(`${cmd}: a subcommand is required.`, cmd);
   const cwd = values.cwd ?? process.cwd();
@@ -212,16 +214,46 @@ async function main(): Promise<number> {
         await send('init', { command: 'init', counts: { block: 0, warn: 0 }, durationMs: Date.now() - started }, { cwd });
         return 0;
       }
-      const r = init({ cwd, owner: values.owner, base: values.base, force: values.force, preset: values.preset });
-      for (const f of r.written) console.log(`${r.merged?.includes(f) ? 'merged ' : 'created'} ${f}`);
+      const json = values.format === 'json';
+      const say = (line = '') => { if (!json) console.log(line); };
+      const dry = !!values['dry-run'];
+      const notes: InitNotes = { remedies: [] };
+      let r;
+      try { r = init({ cwd, owner: values.owner, base: values.base, force: values.force, preset: values.preset, dryRun: dry, notes }); }
+      catch (error) { console.error(`init failed: ${error instanceof Error ? error.message : String(error)}`); return 1; }
+      if (dry) {
+        if (notes.detection) for (const line of describeDetection(notes.detection)) say(line);
+        for (const f of r.written) say(`would ${r.merged?.includes(f) ? 'edit  ' : 'create'} ${f}`);
+        for (const f of r.skipped) say(`would skip   ${f} (exists, nothing to add)`);
+        for (const x of notes.remedies) say(`Manual step: ${x}`);
+        say('Dry run: nothing was written.');
+        if (json) console.log(JSON.stringify({ dryRun: true, detection: notes.detection, written: r.written, merged: r.merged ?? [], skipped: r.skipped, remedies: notes.remedies }, null, 2));
+        return 0;
+      }
+      for (const f of r.written) say(`${r.merged?.includes(f) ? 'merged ' : 'created'} ${f}`);
       if (values.preset && values.preset !== 'site') {
         assertHuman(process.env, 'guardrails init --preset');
         const added = addDrafts(cwd, presetDrafts(values.preset, listFiles(cwd)));
-        console.log(`journeys: added ${added.length} unapproved drafts from ${values.preset} (${added.join(', ')}). Edit, link specs, then "guardrails journeys approve <ID>".`);
+        say(`journeys: added ${added.length} unapproved drafts from ${values.preset} (${added.join(', ')}). Edit, link specs, then "guardrails journeys approve <ID>".`);
       }
-      for (const f of r.skipped) console.log(`skipped ${f} (exists, nothing to add; --force to overwrite)`);
+      for (const f of r.skipped) say(`skipped ${f} (exists, nothing to add; --force to overwrite)`);
       await send('init', { command: 'init', counts: { block: 0, warn: 0 }, durationMs: Date.now() - started }, { cwd });
-      console.log('Next: add specs to guardrails.config.json, run "guardrails baseline", then "guardrails check".');
+      if (values['no-check'] || values.preset === 'site') {
+        for (const x of notes.remedies) say(`Manual step: ${x}`);
+        say('Next: add specs to guardrails.config.json, run "guardrails baseline", then "guardrails check".');
+        if (json) console.log(JSON.stringify({ written: r.written, merged: r.merged ?? [], skipped: r.skipped, remedies: notes.remedies }, null, 2));
+        return 0;
+      }
+      const done = await finishInit({ cwd, detection: notes.detection, remedies: notes.remedies, knip: !values['no-knip'] });
+      say();
+      for (const line of [...done.notes, ...done.lines]) say(line);
+      if (json) console.log(JSON.stringify({ ok: done.ok, written: r.written, merged: r.merged ?? [], skipped: r.skipped, baselined: done.baselined, detection: notes.detection, summary: done.lines, remedies: done.remedies }, null, 2));
+      return 0;
+    }
+    case 'doctor': {
+      const d = await doctor({ cwd, knip: !values['no-knip'] });
+      if (values.format === 'json') console.log(JSON.stringify({ ok: d.ok, detection: d.detection, summary: d.lines, remedies: d.remedies }, null, 2));
+      else console.log([...describeDetection(d.detection), '', ...d.lines].join('\n'));
       return 0;
     }
     case 'check':
