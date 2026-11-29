@@ -21,7 +21,7 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
     const out = scan({ '.eslintrc.json': rc('import/no-restricted-paths', ZONE) });
     expect(out.proposals).toHaveLength(1);
     expect(frag(out)).toEqual({
-      name: 'eslint:no-restricted-paths:1',
+      name: 'eslint:no-restricted-paths:0a566290',
       from: ['src/ui', 'src/ui/**'],
       to: ['src/db', 'src/db/**'],
       message: 'UI must not read the database (from .eslintrc.json line 3)',
@@ -31,7 +31,7 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
       confidence: 'high',
       recommended: true,
       tool: 'eslint',
-      title: 'Block imports from src/ui, src/ui/** to src/db, src/db/** (ESLint import/no-restricted-paths zone 1).',
+      title: 'Block imports from src/ui, src/ui/** to src/db, src/db/** (ESLint import/no-restricted-paths zone).',
       evidence: [{ path: '.eslintrc.json', line: 3, endLine: 3 }],
     });
     expect(proposalSchema.safeParse(stamp(out.proposals[0])).success).toBe(true);
@@ -41,8 +41,8 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
     const cfg = `export default [\n  { rules: { 'import-x/no-restricted-paths': [2, { basePath: './pkg/', zones: [\n    { target: ['./a', 'b/**/*.ts'], from: 'c/' },\n    { target: 'd', from: 'e' },\n  ] }] } },\n];\n`;
     const out = scan({ 'eslint.config.mjs': cfg });
     expect(out.proposals.map((p) => p.kind === 'architecture.forbidden' && p.fragment)).toMatchObject([
-      { name: 'eslint:no-restricted-paths:1', from: ['pkg/a', 'pkg/a/**', 'pkg/b/**/*.ts'], to: ['pkg/c', 'pkg/c/**'] },
-      { name: 'eslint:no-restricted-paths:2', from: ['pkg/d', 'pkg/d/**'], to: ['pkg/e', 'pkg/e/**'] },
+      { name: 'eslint:no-restricted-paths:942460a6', from: ['pkg/a', 'pkg/a/**', 'pkg/b/**/*.ts'], to: ['pkg/c', 'pkg/c/**'] },
+      { name: 'eslint:no-restricted-paths:c372d29f', from: ['pkg/d', 'pkg/d/**'], to: ['pkg/e', 'pkg/e/**'] },
     ]);
     expect(out.proposals[1].evidence[0].line).toBe(4);
   });
@@ -124,7 +124,7 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
     expect(reasons(out)[0]).toContain('applies only to some files');
   });
 
-  it('SCAN-02 lists a malformed config as skipped and does not crash', () => {
+  it('SCAN-02 lists a malformed config as skipped and does not crash (ESLint)', () => {
     const out = scan({ 'eslint.config.js': 'export default [ { rules: ', '.eslintrc.json': '{ "rules": ' });
     expect(out.proposals).toEqual([]);
     expect(reasons(out)).toHaveLength(2);
@@ -142,7 +142,7 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
     ]);
   });
 
-  it('SCAN-02 reads a config without running it', () => {
+  it('SCAN-02 reads a config without running it (ESLint)', () => {
     const r = repo();
     const marker = join(r.dir, 'pwned.txt');
     const cfg = `require('fs').writeFileSync(${JSON.stringify(marker)}, 'x');\nprocess.exit(1);\nmodule.exports = [{ rules: { 'import/no-restricted-paths': ['error', { zones: [{ target: 'a', from: 'b' }] }] } }];\n`;
@@ -152,7 +152,7 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
     expect(out.proposals).toHaveLength(1);
   });
 
-  it('SCAN-02 does not read a symlinked config', () => {
+  it('SCAN-02 does not read a symlinked config (ESLint)', () => {
     const r = repo({ 'real.json': rc('import/no-restricted-paths', ZONE) });
     let linked = true;
     try {
@@ -174,7 +174,7 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
     expect(JSON.stringify(out)).not.toContain(BIDI);
   });
 
-  it('SCAN-02 gives the same output on every run', () => {
+  it('SCAN-02 gives the same output on every run (ESLint)', () => {
     const r = repo({ '.eslintrc.json': rc('import/no-restricted-paths', `${ZONE}, { "target": "c", "from": "d" }`), '.eslintrc.yml': 'a: 1\n' });
     expect(JSON.stringify(eslintRules.run(ctxFor(r)))).toBe(JSON.stringify(eslintRules.run(ctxFor(r))));
   });

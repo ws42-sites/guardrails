@@ -60,6 +60,11 @@ export function inConfig(cfg: GuardrailsConfig, p: Proposal): boolean {
   }
 }
 
+/** Is the saved list out of date? A list saved with --all is judged against an --all scan, so rejected items do not look like change. */
+export function isStale(cwd: string, savedDigest: string): boolean {
+  return ![scanRepo(cwd), scanRepo(cwd, { all: true })].some((f) => digestOf(serialise(f)) === savedDigest);
+}
+
 export interface ScanOptions {
   /** Include proposals a human rejected before. */
   all?: boolean;
@@ -137,7 +142,7 @@ export function writeScan(cwd: string, file: ScanFile): { path: string; digest: 
   const ignore = '.guardrails/.gitignore';
   const current = readRepoText(cwd, ignore);
   // Never replace an ignore file we could not read (a link, or oversized): that would drop the owner's entries.
-  if (current === null && existsSync(join(cwd, ignore))) throw new Error(`${ignore} is not a plain file under 1 MB; fix it, then run "guardrails scan" again.`);
+  if (current === null && existsSync(join(cwd, ignore))) throw new Error(`${ignore} is not a plain file under 1 MB; fix it, then run "npx guardrails scan" again.`);
   const body = current ?? '';
   if (!body.split(/\r?\n/).includes('proposals.json'))
     safeWrite(cwd, ignore, `${body}${body && !body.endsWith('\n') ? '\n' : ''}proposals.json\n`);
@@ -148,14 +153,14 @@ export function writeScan(cwd: string, file: ScanFile): { path: string; digest: 
 export function readScan(cwd: string): { file: ScanFile; text: string; digest: string } | null {
   if (!existsSync(join(cwd, PROPOSALS_FILE))) return null;
   const text = readRepoText(cwd, PROPOSALS_FILE);
-  if (text === null) throw new Error(`${PROPOSALS_FILE} is not a plain file under 1 MB. Delete it and run "guardrails scan" again.`);
+  if (text === null) throw new Error(`${PROPOSALS_FILE} is not a plain file under 1 MB. Delete it and run "npx guardrails scan" again.`);
   let raw: unknown;
   try {
     raw = JSON.parse(text);
   } catch {
-    throw new Error(`${PROPOSALS_FILE} is not valid JSON. Run "guardrails scan" again.`);
+    throw new Error(`${PROPOSALS_FILE} is not valid JSON. Run "npx guardrails scan" again.`);
   }
   const parsed = scanFileSchema.safeParse(raw);
-  if (!parsed.success) throw new Error(`${PROPOSALS_FILE} is not a valid ${PROPOSALS_FORMAT} file. Run "guardrails scan" again.`);
+  if (!parsed.success) throw new Error(`${PROPOSALS_FILE} is not a valid ${PROPOSALS_FORMAT} file. Run "npx guardrails scan" again.`);
   return { file: parsed.data, text, digest: digestOf(text) };
 }

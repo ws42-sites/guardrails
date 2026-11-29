@@ -115,7 +115,7 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
     ]);
   });
 
-  it('SCAN-02 lists a malformed config as skipped and does not crash', () => {
+  it('SCAN-02 lists a malformed config as skipped and does not crash (dependency-cruiser)', () => {
     const out = scan({ '.dependency-cruiser.js': 'module.exports = { forbidden: [ { name: ', '.dependency-cruiser.json': '{ "forbidden": [ ' });
     expect(out.proposals).toEqual([]);
     expect(reasons(out)).toHaveLength(2);
@@ -128,7 +128,7 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
     expect(reasons(out)).toEqual([expect.stringContaining('uses a function call')]);
   });
 
-  it('SCAN-02 reads a config without running it', () => {
+  it('SCAN-02 reads a config without running it (dependency-cruiser)', () => {
     const r = repo();
     const marker = join(r.dir, 'pwned.txt');
     r.write({ '.dependency-cruiser.js': `require('fs').writeFileSync(${JSON.stringify(marker)}, 'x');\nprocess.exit(1);\n${wrap(OK)}` });
@@ -137,7 +137,7 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
     expect(out.proposals).toHaveLength(1);
   });
 
-  it('SCAN-02 does not read a symlinked config', () => {
+  it('SCAN-02 does not read a symlinked config (dependency-cruiser)', () => {
     const r = repo({ 'real.js': wrap(OK) });
     let linked = true;
     try {
@@ -161,7 +161,7 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
     expect(p.kind === 'architecture.forbidden' && p.fragment.name).toBe('dependency-cruiser:bad-2Jname');
   });
 
-  it('SCAN-02 gives the same output on every run', () => {
+  it('SCAN-02 gives the same output on every run (dependency-cruiser)', () => {
     const r = repo({ '.dependency-cruiser.js': wrap(OK, "    { name: 'b', severity: 'error', from: {}, to: { path: '^b/' } }") });
     const a = depcruiseRules.run(ctxFor(r));
     const b = depcruiseRules.run(ctxFor(r));

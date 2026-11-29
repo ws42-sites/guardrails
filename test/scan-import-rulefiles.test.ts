@@ -5,7 +5,7 @@ import { codeownerTiers } from '../src/scan/importers/codeowners.js';
 import { ruleFileLocks } from '../src/scan/importers/rulefiles.js';
 import { proposalSchema, stamp } from '../src/scan/schema.js';
 import { repo } from './helpers/repo.js';
-import { ESC, ctxFor } from './helpers/scan-import.js';
+import { BIDI, ESC, ctxFor } from './helpers/scan-import.js';
 
 const locks = (files: Record<string, string>, extra: object = {}) => ruleFileLocks.run(ctxFor(repo(files), extra));
 const paths = (out: ReturnType<typeof locks>) => out.proposals.map((p) => (p.kind === 'lock.path' ? p.fragment.path : ''));
@@ -97,7 +97,7 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
     expect(ruleFileLocks.run(ctxFor(r)).proposals).toEqual([]);
   });
 
-  it('SCAN-02 gives the same output on every run', () => {
+  it('SCAN-02 gives the same output on every run (rule files)', () => {
     const r = repo({ 'ruff.toml': 'x = 1', 'a/deny.toml': 'x = 1', 'pyproject.toml': '[tool.ruff]\nx = 1\n' });
     expect(JSON.stringify(ruleFileLocks.run(ctxFor(r)))).toBe(JSON.stringify(ruleFileLocks.run(ctxFor(r))));
   });
@@ -184,6 +184,16 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
     expect(JSON.stringify(out)).not.toContain(ESC);
   });
 
+  it('SCAN-02 locks only paths of plain characters; any other name is skipped with a clean reason', () => {
+    const odd = ['src[a]/ruff.toml', 'x{y}/deny.toml', 'pkg!/clippy.toml', 'a b/ruff.toml'];
+    // A bidi name never even gets read (the evidence layer refuses it), so it yields no lock and no entry that could echo it.
+    const out = locks({ [`evil${BIDI}/biome.json`]: 'x = 1\n', 'ok-dir_1.2/@s+t/ruff.toml': 'x = 1\n', ...Object.fromEntries(odd.map((f) => [f, 'x = 1\n'])) });
+    expect(paths(out)).toEqual(['ok-dir_1.2/@s+t/ruff.toml']);
+    expect(out.skipped).toHaveLength(odd.length);
+    expect((out.skipped ?? []).every((x) => x.reason.includes('is not locked because its name holds characters Guardrails cannot lock safely'))).toBe(true);
+    expect(JSON.stringify(out.skipped)).not.toContain(BIDI);
+  });
+
   it('SCAN-02 does not read a symlinked CODEOWNERS', () => {
     const r = repo({ ...SRC, 'real-owners': '/src/api/ @a\n' });
     r.remove('.github/CODEOWNERS');
@@ -198,7 +208,7 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
     expect(linked ? out.partial : true).toBe(true);
   });
 
-  it('SCAN-02 gives the same output on every run', () => {
+  it('SCAN-02 gives the same output on every run (code owners)', () => {
     const r = repo({ ...SRC, '.github/CODEOWNERS': OWNERS });
     expect(JSON.stringify(codeownerTiers.run(ctxFor(r, NO_TIERS)))).toBe(JSON.stringify(codeownerTiers.run(ctxFor(r, NO_TIERS))));
   });

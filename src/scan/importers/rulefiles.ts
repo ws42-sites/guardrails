@@ -26,6 +26,9 @@ const SECTIONS: { file: string; tool: string; section: RegExp }[] = [
   { file: 'Cargo.toml', tool: 'Cargo lints', section: /^\s*\[(?:workspace\.)?lints(?:\.[^\]]*)?\]/ },
 ];
 
+// A lock path is a glob in the config, so a name holding glob, control or bidi characters could mean more than the file.
+const PLAIN_PATH = /^[A-Za-z0-9._/@+-]+$/;
+
 export const ruleFileLocks: Producer = {
   name: 'rule files',
   run(ctx) {
@@ -50,7 +53,9 @@ export const ruleFileLocks: Producer = {
       };
       if (tool) {
         const evidence = cite(ctx.cwd, file, 1, 1, text);
-        if (evidence && file.length <= 280) {
+        if (evidence && !PLAIN_PATH.test(file)) {
+          skipped.push({ tool, reason: sanitise(`${sanitise(file, 120)} is not locked because its name holds characters Guardrails cannot lock safely. Rename it or add the lock by hand.`, 300), evidence });
+        } else if (evidence && file.length <= 280) {
           proposals.push({
             kind: 'lock.path',
             source: 'imported',

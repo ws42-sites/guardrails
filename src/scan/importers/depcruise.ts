@@ -1,6 +1,7 @@
 import { cite, readRepoText, sanitise } from '../evidence.js';
-import { elementSpans, findProperties, isPlainObject, isUnreadable, opaqueOf, stringList, unreadableReason, type Lit, type Span } from '../literal.js';
+import { elementSpans, findProperties, isPlainObject, isUnreadable, opaqueOf, stringList, unreadableReason, type Hit, type Lit, type Span } from '../literal.js';
 import type { Draft, Producer, Skipped } from '../schema.js';
+import { MAX_EXEMPT, anyMatch, list, mayOverlap, sourceFiles, stableId, union } from './exempt.js';
 
 const CONFIG = /^\.dependency-cruiser\.(?:js|cjs|mjs|json|jsonc)$/;
 const PLAIN = /^(?:[A-Za-z0-9_@/-]|\\[.\-/@])+$/;
@@ -75,17 +76,72 @@ export function regexToGlobs(re: string): Translation {
   return { globs };
 }
 
-function translateAll(patterns: string[]): Translation {
+const LITERAL = /^(?:[A-Za-z0-9_@-]|\\[.\-@])+$/;
+
+/**
+ * Like regexToGlobs, plus the unanchored form dependency-cruiser's own --init writes ("node_modules", "(dist|coverage)", "\.test\.ts$"):
+ * a plain name with no "/" matches wherever one path segment contains it (or, with "$", ends with it).
+ */
+export function exclusionToGlobs(re: string): Translation {
+  if (re.startsWith('^')) return regexToGlobs(re);
+  const ends = re.endsWith('$') && !re.endsWith('\\$');
+  const body = ends ? re.slice(0, -1) : re;
+  const group = /^\((?:\?:)?(.*)\)$/.exec(body)?.[1];
+  // Outside a group, "gen|zzz$" ends only its last alternative, so one glob style cannot cover them all.
+  if (ends && group === undefined && body.includes('|')) return { why: 'the pattern puts "$" after a list of names that is not in a group' };
+  const alts = (group ?? body).split('|');
+  if (alts.length > MAX_ALTERNATIVES) return { why: `the pattern lists more than ${MAX_ALTERNATIVES} alternatives` };
+  if (!alts.every((a) => LITERAL.test(a))) return { why: 'the pattern is not anchored with ^ and is not a plain name or list of names' };
+  const globs: string[] = [];
+  for (const a of alts) {
+    const name = a.replace(/\\(.)/g, '$1');
+    for (const g of ends ? [`**/*${name}`] : [`**/*${name}*`, `**/*${name}*/**`]) if (!globs.includes(g)) globs.push(g);
+  }
+  return { globs };
+}
+
+function translateAll(patterns: string[], one: (re: string) => Translation = regexToGlobs): Translation {
   const globs: string[] = [];
   for (const p of patterns) {
-    const t = regexToGlobs(p);
+    const t = one(p);
     if ('why' in t) return t;
     for (const g of t.globs) if (!globs.includes(g)) globs.push(g);
   }
   return { globs };
 }
 
-const list = (gs: string[]) => (gs.length <= 3 ? gs.join(', ') : `${gs.slice(0, 3).join(', ')} and ${gs.length - 3} more`);
+
+interface Exclusions {
+  /** Files dependency-cruiser never saw, on either side of a dependency. */
+  exclude: string[];
+  /** Files it saw but did not follow into, so their own imports went unchecked. */
+  follow: string[];
+  /** When set, the only files it looked at. */
+  include: string[] | null;
+}
+
+/** The exclusion settings under "options", as globs; a string is the plain reason one of them has no exact form. */
+function readExclusions(hits: Hit[]): Exclusions | string {
+  const out: Exclusions = { exclude: [], follow: [], include: null };
+  const seen = new Set<string>();
+  // Only the options object counts: a reporter's own "filters" or a stray key deeper down says nothing about what was checked.
+  for (const h of hits.filter((x) => x.enclosing.length === 2 && x.enclosing[0].includes('options'))) {
+    if (seen.has(h.key)) return `"${h.key}" is set more than once`;
+    seen.add(h.key);
+    if (isUnreadable(h.value)) return `"${h.key}" ${unreadableReason(h.value)}`;
+    let v: Lit | undefined = h.value;
+    if (isPlainObject(v) && !opaqueOf(v).length && Object.keys(v).every((k) => k === 'path')) v = v.path;
+    const patterns = Array.isArray(v) && v.length === 0 ? [] : stringList(v);
+    if (!patterns) return `"${h.key}" is not a plain pattern or list of patterns`;
+    const t = translateAll(patterns, exclusionToGlobs);
+    if ('why' in t) return `"${h.key}": ${t.why}`;
+    if (t.globs.length > MAX_EXEMPT) return `"${h.key}" lists too many patterns`;
+    if (h.key === 'exclude') out.exclude = t.globs;
+    else if (h.key === 'doNotFollow') out.follow = t.globs;
+    else out.include = patterns.length ? t.globs : null;
+  }
+  return out;
+}
 
 interface Rule {
   name: string | undefined;
@@ -103,7 +159,7 @@ function readRule(rule: Lit): Rule | string {
   const other = Object.keys(rule).find((k) => !['name', 'comment', 'severity', 'from', 'to'].includes(k));
   if (other) return `the rule uses "${other}", which Guardrails does not translate`;
   if (rule.severity !== 'error')
-    return rule.severity === undefined ? 'severity is not set, so dependency-cruiser treats it as a warning' : 'severity is not "error", so the rule stays in dependency-cruiser';
+    return rule.severity === undefined ? 'severity is not set, so dependency-cruiser treats it as a warning' : 'its severity is not "error", and Guardrails only imports rules that block';
   const side = (v: Lit | undefined, label: string, allowed: string[]): { path: Lit | undefined; pathNot: Lit | undefined } | string => {
     if (v === undefined) return `the rule has no "${label}"`;
     if (!isPlainObject(v) || opaqueOf(v).length) return `"${label}" is not a plain pattern list`;
@@ -167,6 +223,13 @@ export const depcruiseRules: Producer = {
         skip({ line: 1, endLine: 1 }, `This file could not be read as plain data (${error}), so none of its rules are imported.`);
         continue;
       }
+      // Files the team left out of dependency-cruiser were never checked; each rule is compared with them below.
+      const ex = readExclusions(findProperties(text, ['exclude', 'doNotFollow', 'includeOnly'], /\.jsonc?$/.test(file)).hits);
+      if (typeof ex === 'string') {
+        skip({ line: 1, endLine: 1 }, `This config leaves some files out of dependency-cruiser in a way Guardrails cannot translate exactly (${ex}), so none of its rules are imported.`);
+        continue;
+      }
+      const code = sourceFiles(ctx.files);
       for (const hit of hits) {
         if (hit.key === 'extends') {
           skip(hit, 'This config extends a preset. Preset rules are not imported.');
@@ -180,11 +243,27 @@ export const depcruiseRules: Producer = {
         hit.value.forEach((rule, i) => {
           const span = spans[i] ?? hit;
           const r = readRule(rule);
-          if (typeof r === 'string') return skip(span, `Rule ${i + 1} stays in dependency-cruiser: ${r}.`);
+          // Name the rule in every message, so a person can find it in their config.
+          const which = isPlainObject(rule) && typeof rule.name === 'string' ? `"${sanitise(rule.name, 60)}"` : `${i + 1}`;
+          if (typeof r === 'string') return skip(span, `Rule ${which} stays in dependency-cruiser: ${r}.`);
+          const fromAll = code.filter((f) => anyMatch([f], r.from));
+          const toAll = code.filter((f) => anyMatch([f], r.to));
+          if (ex.include && [...fromAll, ...toAll].some((f) => !anyMatch([f], ex.include as string[]))) {
+            return skip(span, `Rule ${which} stays in dependency-cruiser: some files it covers are outside its includeOnly setting, so it never checked them.`);
+          }
+          if (anyMatch(toAll, ex.exclude) || mayOverlap(r.to, ex.exclude)) {
+            return skip(span, `Rule ${which} stays in dependency-cruiser: some files it protects are excluded there, and Guardrails cannot exempt the protected side.`);
+          }
+          // Skipped files and unfollowed modules never had their imports checked; only the importing side can be exempted.
+          const exemptions = union(ex.exclude, ex.follow);
+          const notImporters = r.except ?? [];
+          const exempted = anyMatch(fromAll.filter((f) => !anyMatch([f], notImporters)), exemptions) || mayOverlap(r.from, exemptions);
+          const except = exempted ? union(r.except, exemptions) : r.except;
           const evidence = cite(ctx.cwd, file, span.line, span.endLine, text);
           if (!evidence) return;
           const label = r.name ? sanitise(r.name, 60) : `#${i + 1}`;
-          const slug = (r.name ?? String(i + 1)).replace(/[^A-Za-z0-9:_.-]+/g, '-');
+          // A rule with no name is named by what it says, so reordering the list does not rename it.
+          const slug = (r.name ?? stableId(r.from, r.to)).replace(/[^A-Za-z0-9:_.-]+/g, '-');
           const msg = r.comment ? sanitise(r.comment, 160) : `Imports from ${list(r.from)} to ${list(r.to)} are not allowed`;
           proposals.push({
             kind: 'architecture.forbidden',
@@ -193,13 +272,13 @@ export const depcruiseRules: Producer = {
             recommended: true,
             tool: 'dependency-cruiser',
             title: `Block imports from ${list(r.from)} to ${list(r.to)} (dependency-cruiser rule "${label}").`,
-            detail: 'An exact translation of the rule, which your team already enforces. Guardrails never applies boundaries to tests.',
+            detail: `An exact translation of the rule, which your team already enforces. Guardrails never applies boundaries to tests.${exempted ? ` Files dependency-cruiser leaves out (${list(exemptions)}) are listed as exceptions, because it never checked them.` : ''}`,
             evidence: [evidence],
             fragment: {
               name: `dependency-cruiser:${slug}`.slice(0, 120),
               from: r.from,
               to: r.to,
-              ...(r.except ? { except: r.except } : {}),
+              ...(except ? { except } : {}),
               message: `${msg} (from ${file} line ${span.line})`,
             },
           });

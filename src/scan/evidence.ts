@@ -61,7 +61,10 @@ export function cite(cwd: string, rel: string, line: number, endLine = line, tex
   if (text === null || !Number.isInteger(line) || !Number.isInteger(endLine) || line < 1 || endLine < line) return null;
   const all = linesOf(text);
   if (endLine > all.length) return null;
-  return { path: rel, line, endLine, hash: sha256(all.slice(line - 1, endLine).join('\n')), excerpt: sanitise(all[line - 1], 200) };
+  const cited = all.slice(line - 1, endLine);
+  // A multi-line rule often opens with a bare "{"; quote its first line that says something.
+  const telling = cited.find((l) => /[A-Za-z0-9]/.test(l)) ?? cited[0];
+  return { path: rel, line, endLine, hash: sha256(cited.join('\n')), excerpt: sanitise(telling, 200) };
 }
 
 /** 1-based line number of a character offset. */

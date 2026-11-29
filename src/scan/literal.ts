@@ -133,8 +133,16 @@ export function findProperties(text: string, keys: readonly string[], json = fal
   const visit = (n: Node) => {
     let pushed = false;
     if (n.type === 'ObjectExpression') {
-      stack.push((n.properties as Node[]).filter((p) => p.type === 'Property').map((p) => keyName(p)).filter((k): k is string => k !== null));
+      // A spread or computed key is kept as a placeholder so a caller can tell the object holds more than its named keys.
+      stack.push((n.properties as Node[]).map((p) => (p.type === 'Property' ? (keyName(p) ?? '...') : '...')));
       pushed = true;
+    }
+    // A named helper call such as ESLint's globalIgnores([...]) is read through its first argument, as if it were a property of that name.
+    if (n.type === 'CallExpression') {
+      const callee = n.callee as Node;
+      const args = n.arguments as Node[];
+      if (callee.type === 'Identifier' && wanted.has(callee.name as string))
+        hits.push({ key: callee.name as string, line: n.loc.start.line, endLine: n.loc.end.line, value: args[0] ? evaluate(args[0]) : bad('has no argument'), enclosing: stack.map((s) => [...s]) });
     }
     if (n.type === 'Property') {
       const k = keyName(n);
