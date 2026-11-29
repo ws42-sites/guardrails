@@ -155,6 +155,7 @@ export const testSpecs: Producer = {
     }
 
     const proposals: Draft[] = [];
+    const texts = new Map<string, string | null>();
     for (const id of [...found.keys()].sort()) {
       const f = found.get(id) as Found;
       const hits = [...f.hits.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
@@ -162,7 +163,14 @@ export const testSpecs: Producer = {
       const pick = hits.find((h) => h.suite && h.text !== null && leadId(h.text) === id) ?? hits.find((h) => h.text !== null);
       let behaviour = pick?.text ? safe(leadId(pick.text) === id ? stripId(pick.text) : pick.text, 300) : '';
       if (behaviour.length < 3) behaviour = `Behaviour covered by tests tagged ${id}`;
-      const evidence = hits.map((h) => cite(ctx.cwd, h.file, h.line)).filter((e): e is Evidence => e !== null).map(fit).slice(0, MAX_EVIDENCE);
+      // Stop at the evidence cap, and read each file once per scan however many hits it holds.
+      const evidence: Evidence[] = [];
+      for (const h of hits) {
+        if (evidence.length >= MAX_EVIDENCE) break;
+        if (!texts.has(h.file)) texts.set(h.file, readRepoText(ctx.cwd, h.file));
+        const e = cite(ctx.cwd, h.file, h.line, h.line, texts.get(h.file) ?? null);
+        if (e) evidence.push(fit(e));
+      }
       if (!evidence.length) continue;
       const guess = f.explicit ? '' : ' The ID was decoded from a test name, so check it is a real spec ID first.';
       proposals.push({

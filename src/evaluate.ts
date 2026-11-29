@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { GuardrailsConfig } from './config.js';
 import type { Mode } from './types.js';
+import { joinInside } from './safe-path.js';
 
 const id = z.number().int().positive();
 const at = z.string().datetime({ offset: true });
@@ -77,7 +78,7 @@ export function evaluate(ledger: LedgerEntry[], rules: { id: string; mode: Mode 
   return { proposals, markdown: '# Guardrails evaluation\n\nProposals only; human approval required.\n\n' + proposals.map((p) => `- ${p.action} ${p.rule ?? 'new rule'}: ${p.rationale} PRs: ${p.evidence.join(', ') || 'none'}`).join('\n') + '\n' };
 }
 export function evaluateCached(cwd: string, rules: { id: string; mode: Mode }[], config: GuardrailsConfig, options: { since?: string; now: Date; cache?: string }): Evaluation {
-  const file = resolve(cwd, config.evaluation.ledgerFile);
+  const file = joinInside(cwd, config.evaluation.ledgerFile);
   const content = existsSync(file) ? readFileSync(file, 'utf8') : '';
   const key = createHash('sha256').update(JSON.stringify([content, rules, config.rules, config.evaluation, options.since, options.now.toISOString()])).digest('hex');
   const cached = resolve(cwd, options.cache ?? 'node_modules/.cache/guardrails', `evaluate-${key}.json`);
