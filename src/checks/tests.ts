@@ -1,12 +1,14 @@
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { configFromSources } from '../config-md.js';
 import type { CheckContext, CheckOutput, Metric, Tier, Violation } from '../types.js';
 import { inventory, matcherRank, type TestCase } from '../inventory.js';
 import {
   diffAgainst, filesAt, isHelperFile, isProductFile, isTestFile, lineCount, listFiles, matchesAny,
-  mergeBase, readText, showAt, tierOf, violation,
+  isSafeRef, mergeBase, readText, showAt, tierOf, violation,
 } from '../util.js';
 import { ruleInfo } from '../rules.js';
-import { TAG_HINT, readBridged, readBridgedAt, type Bridged } from '../ropeline.js';
+import { TAG_HINT, bridgedLanguage, readBridged, readBridgedAt, type Bridged } from '../ropeline.js';
 import { LEGACY_LABELS, hasLabel } from '../labels.js';
 import { testRunnerChanges } from './runner-config.js';
 import { scriptChainChanges } from './runner-scripts.js';
@@ -34,11 +36,61 @@ export interface TestIndex {
   bridgeError?: string;
 }
 
+/**
+ * Parsing is the dear part of a check, and tests, lint and journeys each index the same files. The cache is keyed by
+ * a hash of the source, so an edited file always re-parses and a stale entry is impossible.
+ */
+const parsed = new Map<string, ReturnType<typeof inventory>>();
+function parseOnce(text: string, idPattern: string, file: string): ReturnType<typeof inventory> {
+  const key = `${file}\0${idPattern}\0${createHash('sha1').update(text).digest('hex')}`;
+  let inv = parsed.get(key);
+  if (!inv) {
+    if (parsed.size >= 5000) parsed.clear();
+    inv = inventory(text, idPattern, file);
+    parsed.set(key, inv);
+  }
+  return inv;
+}
+
+/**
+ * Every file's text at `ref` from one `git cat-file --batch`, not one git process each (about 40 ms apiece).
+ * Files git cannot return are left out, as showAt() returns null for them.
+ */
+function readManyAt(cwd: string, ref: string, files: string[]): Map<string, string> {
+  const out = new Map<string, string>();
+  // A name with a newline cannot be sent on the line-based batch input, so it keeps the one-at-a-time path.
+  const batched = files.filter((f) => !f.includes('\n'));
+  for (const f of files) if (f.includes('\n')) { const t = showAt(cwd, ref, f); if (t !== null) out.set(f, t); }
+  if (!batched.length || !isSafeRef(ref)) return out;
+  let buf: Buffer;
+  try {
+    buf = execFileSync('git', ['cat-file', '--batch'], { cwd, input: batched.map((f) => `${ref}:${f}\n`).join(''), maxBuffer: 1 << 30 });
+  } catch {
+    for (const f of batched) { const t = showAt(cwd, ref, f); if (t !== null) out.set(f, t); }
+    return out;
+  }
+  let at = 0;
+  for (const f of batched) {
+    const end = buf.indexOf(0x0a, at);
+    if (end < 0) break;
+    const header = buf.subarray(at, end).toString('utf8').split(' ');
+    at = end + 1;
+    if (header[header.length - 1] === 'missing' || header[1] !== 'blob') continue;
+    const size = Number(header[2]);
+    out.set(f, buf.subarray(at, at + size).toString('utf8'));
+    at += size + 1;
+  }
+  return out;
+}
+
+/** Titles come from the repo: keep a newline in one from starting a fresh line (and a CI workflow command) in a report. */
+const shown = (title: string): string => title.replace(/\s*[\r\n\u2028\u2029]+\s*/g, ' ');
+
 export function indexTests(ctx: CheckContext, files = listFiles(ctx.cwd)): TestIndex {
   const byFile: Record<string, TestCase[]> = {};
   const parseErrors: Record<string, string> = {};
   for (const f of files.filter((x) => isTestFile(ctx.config, x))) {
-    const inv = inventory(readText(ctx.cwd, f), ctx.config.specs.idPattern, f);
+    const inv = parseOnce(readText(ctx.cwd, f), ctx.config.specs.idPattern, f);
     byFile[f] = inv.tests;
     if (inv.parseError) parseErrors[f] = inv.parseError;
   }
@@ -97,15 +149,15 @@ export function checkTests(ctx: CheckContext, files = listFiles(ctx.cwd)): Check
     total += tests.length;
     for (const t of tests) {
       if (t.malformedId) {
-        v.push(violation('TEST-1', file, `"${t.title}": "${t.malformedId}" does not match ${cfg.specs.idPattern}.`, `malformed:${t.title}`, t.line));
+        v.push(violation('TEST-1', file, `"${shown(t.title)}": "${t.malformedId}" does not match ${cfg.specs.idPattern}.`, `malformed:${t.title}`, t.line));
       } else if (!t.specId) {
         const lang = index.bridged?.[file];
         const hint = lang ? `${TAG_HINT[lang]}, using an ID from guardrails.config.json specs.items.` : 'Start the title (or its describe) with an ID from guardrails.config.json specs.items, e.g. "REVIEW-03 ...".';
-        const x = violation('TEST-1', file, `"${t.title}" has no spec ID. ${hint}`, `missing:${t.title}`, t.line);
+        const x = violation('TEST-1', file, `"${shown(t.title)}" has no spec ID. ${hint}`, `missing:${t.title}`, t.line);
         x.maxMode = 'warn';
         v.push(x);
       } else if (!specs[t.specId]) {
-        v.push(violation('TEST-1', file, `"${t.title}" uses ${t.specId}, which is not in specs.items. Add the behaviour to the spec block first (a code owner reviews it).`, `unknown:${t.specId}:${t.title}`, t.line));
+        v.push(violation('TEST-1', file, `"${shown(t.title)}" uses ${t.specId}, which is not in specs.items. Add the behaviour to the spec block first (a code owner reviews it).`, `unknown:${t.specId}:${t.title}`, t.line));
       }
     }
     const lang = index.bridged?.[file];
@@ -119,8 +171,8 @@ export function checkTests(ctx: CheckContext, files = listFiles(ctx.cwd)): Check
         : weakness(t);
       // TEST-5 for the bridged languages: ropeline sees what the JS lint rules cannot.
       if (lang && (t.skipped || t.focused))
-        v.push(violation('TEST-5', file, `"${t.title}" is ${t.focused ? 'focused' : 'skipped or compiled out'}, so it does not run. Remove the ignore/skip/cfg, or delete the test.`, `${t.focused ? 'focus' : 'skip'}:${t.title}`, t.line));
-      if (weak) v.push(violation('TEST-5W', file, `"${t.title}": ${weak}`, `weak:${t.title}`, t.line));
+        v.push(violation('TEST-5', file, `"${shown(t.title)}" is ${t.focused ? 'focused' : 'skipped or compiled out'}, so it does not run. Remove the ignore/skip/cfg, or delete the test.`, `${t.focused ? 'focus' : 'skip'}:${t.title}`, t.line));
+      if (weak) v.push(violation('TEST-5W', file, `"${shown(t.title)}": ${weak}`, `weak:${t.title}`, t.line));
     }
     // Rust keeps unit tests inside product files, so the test-file cap applies only under tests/.
     if (lang === 'rust' && !file.split('/').includes('tests')) continue;
@@ -144,11 +196,22 @@ export function checkTests(ctx: CheckContext, files = listFiles(ctx.cwd)): Check
   }
   metrics.push({ name: 'specs', value: matrix.length, detail: `${matrix.filter((r) => r.tests.length).length} with tests` });
 
-  if (ctx.base) diffChecks(ctx, index, v, metrics);
+  if (ctx.base) diffChecks(ctx, index, files, v, metrics);
   return { violations: v, metrics };
 }
 
-function diffChecks(ctx: CheckContext, index: TestIndex, v: Violation[], metrics: Metric[]): void {
+/** Paths that differ from `ref` in the working tree, read with -z so no name is quoted or altered. */
+function changedPaths(cwd: string, ref: string): Set<string> | null {
+  try {
+    const out = execFileSync('git', ['diff', '--name-only', '-z', '--no-renames', ref, '--'], { cwd, encoding: 'utf8', maxBuffer: 128 << 20, stdio: ['ignore', 'pipe', 'pipe'] });
+    return new Set(out.split('\0').filter(Boolean));
+  } catch {
+    // Unknown means nothing may be assumed unchanged: every base file is read.
+    return null;
+  }
+}
+
+function diffChecks(ctx: CheckContext, index: TestIndex, files: string[], v: Violation[], metrics: Metric[]): void {
   const cfg = ctx.config;
   const base = ctx.base as string;
   const mb = mergeBase(ctx.cwd, base);
@@ -184,19 +247,38 @@ function diffChecks(ctx: CheckContext, index: TestIndex, v: Violation[], metrics
   // ---- TEST-7 weakening ----
   const reduceOk = hasLabel(ctx.labels, cfg.tests.testsRemovedLabel, LEGACY_LABELS.testsRemoved);
   const baseTests: Record<string, TestCase[]> = {};
-  for (const f of filesAt(ctx.cwd, mb).filter((x) => isTestFile(cfg, x))) {
-    const src = showAt(ctx.cwd, mb, f);
-    if (src) baseTests[f] = inventory(src, cfg.specs.idPattern, f).tests;
-  }
+  // A file the diff does not list is byte-identical on base, so head's parse stands in for it. Only the rest is read,
+  // all in one batch.
+  const atBase = filesAt(ctx.cwd, mb);
+  const baseFiles = atBase.filter((x) => isTestFile(cfg, x));
+  // The changed set comes from NUL-separated names: diff headers add a trailing tab to a path with a space, so
+  // keying on them would call that file unchanged and hide its weakening.
+  const changed = changedPaths(ctx.cwd, mb);
+  const unchanged = (f: string): boolean => !!changed && !changed.has(f) && !(f in diff) && !!index.byFile[f] && !index.bridged?.[f] && !index.parseErrors[f];
+  for (const f of baseFiles) if (unchanged(f)) baseTests[f] = index.byFile[f];
+  for (const [f, src] of readManyAt(ctx.cwd, mb, baseFiles.filter((f) => !unchanged(f))))
+    if (src) baseTests[f] = parseOnce(src, cfg.specs.idPattern, f).tests;
   // Compare bridged tests only when head could read them too, or every one would look deleted.
-  const bridgedBase = index.bridgeError ? null : readBridgedAt(ctx.cwd, cfg, mb);
+  // With no Rust, Python or Go file in the diff, every one is byte-identical on base, so head's read stands in for
+  // the base read (a copy of each file into a temp folder and a second run of the binary). Unknown changes read.
+  const bridgedInDiff = !changed || [...changed, ...Object.keys(diff)].some((f) => bridgedLanguage(f));
+  const bridgedBase = index.bridgeError || !bridgedInDiff ? null : readBridgedAt(ctx.cwd, cfg, mb);
+  const bridgedFiles = new Set<string>();
   if (bridgedBase && 'error' in bridgedBase) metrics.push({ name: 'ropeline', value: 'error', detail: bridgedBase.error });
   else if (bridgedBase) {
     // A file head could not read (it grew past the size cap, say) would otherwise look emptied.
     const unreadNow = new Set(index.bridgeUnread ?? []);
     for (const [f, ts] of Object.entries(bridgedBase.byFile)) if (!unreadNow.has(f)) baseTests[f] = ts;
+    for (const f of Object.keys(bridgedBase.language)) bridgedFiles.add(f);
+  } else if (!index.bridgeError && !bridgedInDiff) {
+    // Only files that exist on base count as base tests: a new untracked file has none.
+    const onBase = new Set(atBase);
+    for (const [f, lang] of Object.entries(index.bridged ?? {})) {
+      if (!lang || !onBase.has(f)) continue;
+      bridgedFiles.add(f);
+      if (index.byFile[f]) baseTests[f] = index.byFile[f];
+    }
   }
-  const bridgedFiles = new Set(Object.keys(bridgedBase && !('error' in bridgedBase) ? bridgedBase.language : {}));
   const headByTitle = new Map<string, { file: string; test: TestCase }[]>();
   for (const [file, ts] of Object.entries(index.byFile)) for (const test of ts) headByTitle.set(test.title, [...(headByTitle.get(test.title) ?? []), { file, test }]);
   // Python, Rust and Go names are often generic (test_init), so a bridged test counts as moved only
@@ -233,12 +315,12 @@ function diffChecks(ctx: CheckContext, index: TestIndex, v: Violation[], metrics
         if (!elsewhere.length) deleted.push(`${file}: ${bt.title}`);
         else if (!elsewhere.some((e) => !weaker(e.file, bt, e.test))) {
           const best = elsewhere.reduce((a, b) => (b.test.expects > a.test.expects ? b : a));
-          v.push(violation('TEST-7', best.file, `"${bt.title}" moved from ${file} and ${weaker(best.file, bt, best.test)}`, `moved:${bt.title}`, best.test.line));
+          v.push(violation('TEST-7', best.file, `"${shown(bt.title)}" moved from ${file} and ${weaker(best.file, bt, best.test)}`, `moved:${bt.title}`, best.test.line));
         }
         continue;
       }
       const why = weaker(file, bt, ht);
-      if (why) v.push(violation('TEST-7', file, `"${bt.title}" ${why}`, why.startsWith('lost') ? `expects:${bt.title}` : `matcher:${bt.title}`, ht.line));
+      if (why) v.push(violation('TEST-7', file, `"${shown(bt.title)}" ${why}`, why.startsWith('lost') ? `expects:${bt.title}` : `matcher:${bt.title}`, ht.line));
     }
   }
   // A file ropeline read on base but cannot read now (padded past its size cap, moved under a dot-folder)
@@ -255,10 +337,10 @@ function diffChecks(ctx: CheckContext, index: TestIndex, v: Violation[], metrics
     metrics.push({ name: 'tests.deletedFromBase', value: deleted.length, detail: deleted.slice(0, 50).join('\n') });
     if (!reduceOk)
       for (const d of deleted)
-        v.push(violation('TEST-7', d.split(': ')[0], `deleted base test "${d.slice(d.indexOf(': ') + 2)}". Deleting base tests needs a code owner to add the "${cfg.tests.testsRemovedLabel}" label, which approves removing tests.`, `deleted:${d}`));
+        v.push(violation('TEST-7', d.split(': ')[0], `deleted base test "${shown(d.slice(d.indexOf(': ') + 2))}". Deleting base tests needs a code owner to add the "${cfg.tests.testsRemovedLabel}" label, which approves removing tests.`, `deleted:${d}`));
   }
 
-  configWeakening(ctx, mb, v);
+  configWeakening(ctx, mb, v, files);
 }
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
@@ -324,7 +406,7 @@ const thresholdNumbers = (src: string): Record<string, number> => {
   return out;
 };
 
-function configWeakening(ctx: CheckContext, mb: string, v: Violation[]): void {
+function configWeakening(ctx: CheckContext, mb: string, v: Violation[], files: string[]): void {
   const configFiles = ['guardrails.md', 'guardrails.config.json'];
   const before = configFiles.map((f) => showAt(ctx.cwd, mb, f));
   const after = configFiles.map((f) => { try { return readText(ctx.cwd, f); } catch { return null; } });
@@ -341,7 +423,7 @@ function configWeakening(ctx: CheckContext, mb: string, v: Violation[]): void {
   if (before.some((s) => s !== null) && !ctx.labels.includes(ctx.config.labels.configApproved))
     for (const c of dedupeChanges([...testRunnerChanges(ctx, mb), ...scriptChainChanges(ctx, mb)]))
       v.push(violation('TEST-7', c.file, `test runner loosened: ${c.what}. Changing what the test job runs can make it pass while running nothing; a code owner must add the "${ctx.config.labels.configApproved}" label, which approves it.`, `runner:${c.file}:${c.what}`));
-  for (const f of listFiles(ctx.cwd).filter((x) => THRESHOLD_FILES.test(x))) {
+  for (const f of files.filter((x) => THRESHOLD_FILES.test(x))) {
     const old = showAt(ctx.cwd, mb, f);
     if (!old) continue;
     const a = thresholdNumbers(old);

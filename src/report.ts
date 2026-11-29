@@ -9,6 +9,13 @@ const group = (fs: Finding[]) => {
   return [...m.entries()].sort(([a], [b]) => a.localeCompare(b));
 };
 
+/**
+ * CI runners read a line that starts with :: (or ##[) as a workflow command. Messages carry repo text, so a hostile
+ * test title could forge annotations or mask output. A backslash in front stops the line being read as a command.
+ */
+const defuse = (text: string): string =>
+  text.replace(/(^|[\r\n\u2028\u2029])([ \t]*)(::|##\[)/g, '$1$2\\$3');
+
 export function toText(r: Report, { verbose = false } = {}): string {
   const out: string[] = [];
   const live = r.findings.filter((f) => !f.known);
@@ -30,7 +37,7 @@ export function toText(r: Report, { verbose = false } = {}): string {
   }
   for (const m of r.metrics) out.push(`• ${m.name}: ${m.value}${m.detail && !m.detail.includes('\n') ? ` (${m.detail})` : ''}`);
   out.push(`${r.ok ? 'PASS' : 'FAIL'}: ${r.counts.block} blocking, ${r.counts.warn} warnings, ${r.counts.known} known${r.base ? ` (diff vs ${r.base})` : ''}`);
-  return out.join('\n');
+  return defuse(out.join('\n'));
 }
 
 export function toMarkdown(r: Report): string {
