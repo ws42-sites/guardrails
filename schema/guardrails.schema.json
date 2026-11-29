@@ -299,6 +299,115 @@
           "additionalProperties": false,
           "default": {}
         },
+        "assets": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": true
+            },
+            "globs": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "default": [
+                "public/**",
+                "static/**",
+                "assets/**",
+                "**/public/**",
+                "**/static/**",
+                "**/assets/**"
+              ]
+            },
+            "extensions": {
+              "type": "object",
+              "properties": {
+                "images": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9]{1,10}$"
+                  },
+                  "default": [
+                    "png",
+                    "jpg",
+                    "jpeg",
+                    "gif",
+                    "webp",
+                    "avif",
+                    "svg",
+                    "ico",
+                    "bmp",
+                    "tif",
+                    "tiff",
+                    "heic"
+                  ]
+                },
+                "fonts": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9]{1,10}$"
+                  },
+                  "default": [
+                    "woff",
+                    "woff2",
+                    "ttf",
+                    "otf",
+                    "eot"
+                  ]
+                },
+                "media": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9]{1,10}$"
+                  },
+                  "default": [
+                    "mp4",
+                    "webm",
+                    "mov",
+                    "mp3",
+                    "wav",
+                    "ogg",
+                    "m4a"
+                  ]
+                },
+                "documents": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9]{1,10}$"
+                  },
+                  "default": [
+                    "pdf"
+                  ]
+                }
+              },
+              "additionalProperties": false,
+              "default": {}
+            },
+            "keep": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "default": [
+                "**/favicon.*",
+                "**/apple-touch-icon*",
+                "**/.well-known/**",
+                "**/android-chrome-*",
+                "**/mstile-*",
+                "**/safari-pinned-tab.*"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "default": {}
+        },
         "scope": {
           "type": "object",
           "properties": {

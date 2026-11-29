@@ -42,6 +42,8 @@ export const LOCK_FLOOR_PATHS = ['.claude/settings.local.json', '.claude/hooks/*
 
 function buildSchemas() {
   const globs = z.array(z.string().min(1));
+  // A bare extension such as "png": no dot, no slash, no wildcard.
+  const extension = z.string().regex(/^[A-Za-z0-9]{1,10}$/, 'use a bare extension such as "png"');
 // A file setting must stay inside the repo: a cloned config must not aim a write at ../ or an absolute path.
 const repoPath = z.string().min(1).refine(isRepoRelativePath, REPO_PATH_MESSAGE);
 const tier = z.enum(['T1', 'T2', 'T3']);
@@ -176,6 +178,25 @@ const configSchema = z
         minLines: z.number().int().positive().default(5),
         minTokens: z.number().int().positive().default(50),
         maxPercent: z.number().min(0).max(100).default(3),
+      })
+      .strict()
+      .default({}),
+    /** ARCH-9: assets (images, fonts, media) that no code, markup or config references. */
+    assets: z
+      .object({
+        enabled: z.boolean().default(true),
+        globs: globs.default(['public/**', 'static/**', 'assets/**', '**/public/**', '**/static/**', '**/assets/**']),
+        extensions: z
+          .object({
+            images: z.array(extension).default(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg', 'ico', 'bmp', 'tif', 'tiff', 'heic']),
+            fonts: z.array(extension).default(['woff', 'woff2', 'ttf', 'otf', 'eot']),
+            media: z.array(extension).default(['mp4', 'webm', 'mov', 'mp3', 'wav', 'ogg', 'm4a']),
+            documents: z.array(extension).default(['pdf']),
+          })
+          .strict()
+          .default({}),
+        // Browsers and servers fetch these by convention, so nothing in the repo needs to name them.
+        keep: globs.default(['**/favicon.*', '**/apple-touch-icon*', '**/.well-known/**', '**/android-chrome-*', '**/mstile-*', '**/safari-pinned-tab.*']),
       })
       .strict()
       .default({}),
