@@ -139,11 +139,20 @@ export function addDrafts(cwd: string, drafts: Record<string, Omit<JourneyDraft,
   return added;
 }
 
+/** Who is deciding: an explicit name wins, then git's user.name; empty when neither is known. */
+export function currentUser(cwd: string, by?: string): string {
+  if (by?.trim()) return by.trim();
+  try {
+    return execFileSync('git', ['config', 'user.name'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return '';
+  }
+}
+
 export function approveJourney(cwd: string, id: string, opts: { by?: string; env?: NodeJS.ProcessEnv } = {}): string {
   const env = opts.env ?? process.env;
   assertHuman(env, 'guardrails journeys approve');
-  let by = opts.by;
-  if (!by) try { by = execFileSync('git', ['config', 'user.name'], { cwd, encoding: 'utf8' }).trim(); } catch { /* no git */ }
+  const by = currentUser(cwd, opts.by);
   if (!by) throw new Error('pass --by <name>: approvals record who approved');
   editConfig(cwd, (raw) => {
     const j = raw.journeys?.items?.[id];
