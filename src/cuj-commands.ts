@@ -28,6 +28,9 @@ export function runJourneys(cwd: string, cfg: GuardrailsConfig, opts: { baseUrl:
   try { createRequire(join(resolve(cwd), 'package.json')).resolve('@playwright/test'); }
   catch { return fail('journeys run: missing @playwright/test; install it in the site first'); }
   if (opts.ids?.some((id) => !cfg.journeys.items[id])) return fail('journeys run: unknown journey ID');
+  // A named journey that cannot run must not turn into a green no-op step in CI.
+  const notRunnable = opts.ids?.filter((id) => !cfg.journeys.items[id].run?.length);
+  if (notRunnable?.length) return fail(`journeys run: ${notRunnable.join(', ')} has no run steps, so it cannot be executed here`);
   const selected = Object.entries(cfg.journeys.items).filter(([id, j]) => j.run?.length && (!opts.ids || opts.ids.includes(id)) && (!opts.onlyEnforced || isJourneyEnforced(j)));
   if (!selected.length) return { code: 0, lines: ['journeys run: no selected executable journeys'] };
   if (selected.some(([id]) => !/^[A-Za-z0-9_-]+$/.test(id))) return fail('journeys run: unsafe journey ID');

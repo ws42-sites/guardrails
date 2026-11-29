@@ -82,10 +82,12 @@ function trustedConfig(cwd: string, config: GuardrailsConfig, opts: ReviewOption
   const at = (file: string): string | null => { try { return git(cwd, ['show', `${base}:${file}`]); } catch { return null; } };
   const json = at('guardrails.config.json');
   const markdown = at('guardrails.md');
-  if (json === null && markdown === null) return config;
+  // Nothing on base vouched for the reviewer, so the PR's own envAllowlist must not widen what its command can read.
+  const untrusted = { ...config, review: { ...config.review, envAllowlist: [] } };
+  if (json === null && markdown === null) return untrusted;
   try {
     const before = configFromSources(markdown, json);
-    return before.review.enabled ? { ...config, review: before.review } : config;
+    return before.review.enabled ? { ...config, review: before.review } : untrusted;
   } catch { return reviewerError('the base branch config could not be read, so the reviewer settings cannot be trusted'); }
 }
 
@@ -95,6 +97,9 @@ export async function review(cwd: string, headConfig: GuardrailsConfig, opts: Re
   if ('verdict' in trusted) return trusted;
   const config = trusted;
   if (!config.review.enabled) return { verdict: 'skipped', findings: [], reason: 'review disabled' };
+  // An enabled review with the stub provider and no failOn patterns can never fail: say so instead of looking like a real pass.
+  if (config.review.provider === 'stub' && !config.review.stub.failOn.length)
+    process.stderr.write('guardrails review: warning: review is enabled with the stub provider and no stub.failOn patterns, so it cannot find anything. Set review.provider to "command" for a real review.\n');
   reviewer ??= createReviewer(config.review);
   try {
     if (config.review.onlyWhenRisky) {
