@@ -11,13 +11,26 @@ on:
       shards: { type: number, default: 4 }
       run: { type: string, default: 'npx vitest run' }
 jobs:
+  plan:
+    # The shard list comes from the same input as SHARDS, so the two cannot drift apart.
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.list.outputs.shards }}
+    steps:
+      - id: list
+        env:
+          SHARDS: ${{ inputs.shards || 4 }}
+        run: |
+          case "$SHARDS" in ''|*[!0-9]*|0) echo "shards must be a positive whole number" >&2; exit 1;; esac
+          echo "shards=[$(seq -s, 1 "$SHARDS")]" >> "$GITHUB_OUTPUT"
   shard:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]  # keep in step with SHARDS below
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     env:
       SHARDS: ${{ inputs.shards || 4 }}
       RUN: ${{ inputs.run || 'npx vitest run' }}

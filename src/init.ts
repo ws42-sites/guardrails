@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { LOCK_FLOOR_PATHS, loadConfig, parseConfig } from './config.js';
 import { detect, type Detection } from './detect.js';
 import { ensureDevDependency, renderWorkflow } from './init-install.js';
+import { AGENT_JSON_FILES, BOM, parseAgentJson } from './init-json.js';
 import { planAssertionSetup } from './init-wire.js';
 import { UNREAD_EXT } from './languages.js';
 import { auditSuite, readSuiteBaseline, toBaseline, writeSuiteBaseline } from './test-suite.js';
@@ -16,7 +17,7 @@ export function initTemplateFiles(): string[] {
 }
 /** Agent settings: hooks that lock spec-tagged tests and guardrails config, plus the MCP server. Merged into existing files. */
 function HOOK_FILES(): string[] {
-  return ['.claude/settings.json', '.mcp.json', '.gemini/settings.json', '.agents/hooks.json', '.agents/mcp_config.json', '.codex/hooks.json'];
+  return AGENT_JSON_FILES;
 }
 type Json = Record<string, unknown>;
 /** Append the template's TOML tables that an existing Codex config lacks. Never edits or duplicates a table; null when nothing is missing. */
@@ -86,7 +87,7 @@ function withFloorOwners(body: string, cwd: string, owner: string): string {
 export interface InitNotes { detection?: Detection; remedies: string[] }
 export interface InitOptions { cwd: string; owner?: string; base?: string; force?: boolean; preset?: string; /** Compute the result without touching the disk. */ dryRun?: boolean; notes?: InitNotes }
 /** `written` is every file init changed; `merged` is the part of it that was added into a file that already existed. */
-export interface InitResult { written: string[]; skipped: string[]; merged?: string[] }
+export interface InitResult { written: string[]; skipped: string[]; merged?: string[]; /** Existing agent files that are not valid JSON, so no hooks were added to them. */ unreadable?: string[] }
 
 export const MARK_START = '<!-- guardrails:start -->';
 export const MARK_END = '<!-- guardrails:end -->';
@@ -170,7 +171,13 @@ export function guessConfig(cwd: string, template: Record<string, unknown>, base
   return cfg;
 }
 
+/** A GitHub CODEOWNERS owner: @user, @org/team or an email. Anything else is silently ignored by GitHub, which leaves the locked paths unowned. */
+export function validOwner(owner: string): boolean {
+  return /^@[\w.-]+(\/[\w.-]+)?$/.test(owner) || /^[^\s@,#]+@[^\s@,#]+\.[^\s@,#]+$/.test(owner);
+}
+
 export function init(opts: InitOptions): InitResult {
+  if (opts.owner !== undefined && !validOwner(opts.owner)) throw new Error(`--owner must be a GitHub @handle, an @org/team or an email address, not "${opts.owner.replace(/[\r\n]/g, ' ')}".`);
   const files0 = listFiles(opts.cwd);
   const detection = detect(opts.cwd, files0);
   // An unknown owner stays @OWNER on purpose: CFG-2 flags it with the exact fix instead of guessing a stranger.
@@ -186,6 +193,7 @@ export function init(opts: InitOptions): InitResult {
   const written: string[] = [];
   const skipped: string[] = [];
   const merged: string[] = [];
+  const unreadable: string[] = [];
   const site = opts.preset === 'site';
   const files = site ? ['guardrails.config.json', '.github/workflows/guardrails.yml'] : FILES;
   for (const tpl of files) {
@@ -216,14 +224,14 @@ export function init(opts: InitOptions): InitResult {
       } else if (!HOOK_FILES().includes(f)) {
         skipped.push(f);
         continue;
-      } else try {
-        const current = JSON.parse(readFileSync(dest, 'utf8'));
-        const next = `${JSON.stringify(mergeSettings(dropLegacyGuardrails(current) as Json, JSON.parse(body)), null, 2)}\n`;
-        if (next === `${JSON.stringify(current, null, 2)}\n`) { skipped.push(f); continue; }
+      } else {
+        const parsed = parseAgentJson(readFileSync(dest, 'utf8'));
+        // A file we cannot parse is not "nothing to add": its hooks are missing, so say so instead of skipping quietly.
+        if (!parsed) { unreadable.push(f); continue; }
+        const bom = parsed.bom ? BOM : '';
+        const next = `${bom}${JSON.stringify(mergeSettings(dropLegacyGuardrails(parsed.value) as Json, JSON.parse(body)), null, 2)}\n`;
+        if (next === `${bom}${JSON.stringify(parsed.value, null, 2)}\n`) { skipped.push(f); continue; }
         body = next;
-      } catch {
-        skipped.push(f);
-        continue;
       }
     }
     if (!site && f === 'guardrails.config.json') body = `${JSON.stringify(guessConfig(opts.cwd, JSON.parse(body), base), null, 2)}\n`;
@@ -262,8 +270,9 @@ export function init(opts: InitOptions): InitResult {
     written.push('.gitignore');
     if (ignore === 'merged') merged.push('.gitignore');
   }
-  if (site) return merged.length ? { written, skipped, merged } : { written, skipped };
-  return { written, skipped, merged };
+  const extra = unreadable.length ? { unreadable } : {};
+  if (site) return merged.length ? { written, skipped, merged, ...extra } : { written, skipped, ...extra };
+  return { written, skipped, merged, ...extra };
 }
 
 const GITIGNORE_NAMES = [...SKIP_DIRS].filter((name) => name !== '.git');
