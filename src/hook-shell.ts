@@ -20,6 +20,20 @@ export const CLI_HUMAN_ONLY = new RegExp(
 // Options may sit between the words: parseArgs accepts them anywhere, so `journeys --by x approve` runs.
 export const JOURNEY_HUMAN_ONLY = new RegExp(String.raw`${GUARD_ENTRY}[^;&|\n]*\bjourneys\b[^;&|\n]*\b(?:approve|draft)\b`);
 
+/** The command with quote and escape characters removed, the way a shell joins `con""firm` or `con\firm` into one word. */
+export const flatten = (command: string): string => command.replace(/["'\\]/g, '');
+
+// `env -i`, `env -S` and a bare `env -` run the next program without the agent marker, so the human-only gates would not see it.
+const ENV_SCRUB = /\benv\s[^;&|\n]*?(?:^|\s)(?:-[A-Za-z]*[iS][A-Za-z]*|--ignore-environment|--split-string|-)(?=\s|=)/;
+// A sub-command word built from a variable or substitution (`${X}firm`, `$(echo confirm)`): its real text is unknown to a regex.
+const DYNAMIC_SUBCOMMAND = new RegExp(String.raw`${GUARD_ENTRY}\s+(?:--?[\w-]+(?:=\S*)?\s+)*\S*[$` + String.fromCharCode(96) + ']');
+
+/** A Guardrails entry point run in a way that hides the human-only sub-command or drops the agent marker. */
+export function obscuredEntry(command: string): boolean {
+  const flat = flatten(command);
+  return new RegExp(GUARD_ENTRY).test(flat) && (ENV_SCRUB.test(flat) || DYNAMIC_SUBCOMMAND.test(flat));
+}
+
 /** True only for a lone `guardrails flag ...` command. Quoted reason text may hold any punctuation; nothing else may chain on. */
 export function isPlainFlag(command: string): boolean {
   // A backslash can escape a quote, so this regex and the shell would disagree about where a string ends.
