@@ -33,7 +33,11 @@ export function checkLanguages(ctx: CheckContext, files = listFiles(ctx.cwd)): C
   const byLanguage = new Map<string, string[]>();
   for (const f of files) {
     const lang = languageOf(f);
-    if (lang) byLanguage.set(lang, [...(byLanguage.get(lang) ?? []), f]);
+    if (!lang) continue;
+    // Push onto the existing list: copying it for every file made a big single-language repo quadratic.
+    const list = byLanguage.get(lang);
+    if (list) list.push(f);
+    else byLanguage.set(lang, [f]);
   }
   const acknowledged = new Set(ctx.config.coverage.acknowledged.map((n) => n.toLowerCase()));
   const violations: Violation[] = [];

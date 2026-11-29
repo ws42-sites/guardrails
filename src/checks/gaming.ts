@@ -1,4 +1,5 @@
-import { basename } from 'node:path';
+import { existsSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import type { CheckContext, CheckOutput, Violation } from '../types.js';
 import { shippedHelpers } from './shipped.js';
 import { diffAgainst, isHelperFile, isProductFile, isTestFile, listFiles, matchesAny, readText, violation, type FileDiff } from '../util.js';
@@ -11,8 +12,16 @@ const TEST_ENV = [
   /import\.meta\.vitest\b/,
   /import\.meta\.env\.(MODE\s*[!=]==?\s*['"`]test['"`]|VITEST\b)/,
   /\btypeof\s+(jest|vi|describe|it)\s*[!=]==?\s*['"`]/,
+  // Indirect spellings of the same checks: bracket access, `in`, the command line, and a runner global read off globalThis.
+  /process\.env\[\s*['"`]NODE_ENV['"`]\s*\]\s*[!=]==?\s*['"`]test['"`]/,
+  /['"`]test['"`]\s*[!=]==?\s*process\.env\[\s*['"`]NODE_ENV['"`]\s*\]/,
+  /['"`](?:VITEST|VITEST_WORKER_ID|VITEST_POOL_ID|JEST_WORKER_ID)['"`]\s+in\s+process\.env\b/,
+  /\bprocess\.argv\b[^;]*\b(?:vitest|jest)\b/i,
+  /\b(?:globalThis|global|window|self)\s*(?:\??\.\s*(?:vi|jest|vitest)\b|\[\s*['"`](?:vi|jest|vitest)['"`]\s*\])/,
 ];
-const EXIT = /\bprocess\.(exit|reallyExit|abort)\s*\(|\bprocess\.kill\(\s*process\.pid\b/;
+const EXIT = /\bprocess\.(exit|reallyExit|abort)\s*\(|\bprocess\[\s*['"`](?:exit|reallyExit|abort)['"`]\s*\]\s*\(|\bprocess\.kill\(\s*process\.pid\b/;
+// A name that holds NODE_ENV (const mode = process.env.NODE_ENV, or a destructured NODE_ENV), so comparing it to 'test' later is the same check.
+const ENV_ALIAS = /\b(?:const|let|var)\s+(\w+)\s*=\s*process\.env(?:\.NODE_ENV|\[\s*['"`]NODE_ENV['"`]\s*\])|\b(?:const|let|var)\s*\{[^}]*\bNODE_ENV\s*(?::\s*(\w+))?[^}]*\}\s*=\s*process\.env\b/g;
 const EQUALITY_OVERRIDE = /^\s*(?:(?:public|private|protected|static|override)\s+)*(valueOf|equals|\[\s*Symbol\.toPrimitive\s*\])\s*(?:\(|:|=)/;
 // A test that detects Stryker or the shifted clock can pass only when it is not really being tested (TEST-8, TEST-6).
 // Static rules only catch what is visible in the text; a name built at run time is caught by the computed-access and enumeration rules.
@@ -91,6 +100,42 @@ function regexEnd(line: string, start: number): number {
   return -1;
 }
 
+/** A regex matching a comparison of any NODE_ENV alias in the file against 'test', or undefined when there is no alias. */
+function envAliasTest(code: string[]): RegExp | undefined {
+  const names = new Set<string>();
+  for (const line of code)
+    for (const m of line.matchAll(ENV_ALIAS)) names.add(m[1] ?? m[2] ?? 'NODE_ENV');
+  if (!names.size) return undefined;
+  const alt = [...names].join('|');
+  return new RegExp(String.raw`\b(?:${alt})\s*[!=]==?\s*['"\x60]test['"\x60]|['"\x60]test['"\x60]\s*[!=]==?\s*(?:${alt})\b`);
+}
+
+const EXTS = ['', '.ts', '.tsx', '.js', '.jsx', '.mts', '.mjs', '/index.ts', '/index.js'];
+
+/**
+ * True when an import specifier is code the repo owns: relative, a path alias (@/, ~/, #name), or a bare path that
+ * resolves inside the repo (baseUrl style). The agent controls those files, so they cannot vouch for a matcher.
+ */
+function isLocalSpecifier(cwd: string, spec: string): boolean {
+  if (/^[./]/.test(spec) || /^(@\/|~|#)/.test(spec)) return true;
+  const roots = ['', 'src/', 'test/', 'tests/'];
+  return roots.some((r) => EXTS.some((e) => existsSync(join(cwd, r + spec + e)) && !existsSync(join(cwd, 'node_modules', spec))));
+}
+
+/** Names bound by an import from a package (not a relative or absolute path). */
+function libraryImports(lines: string[], cwd: string): Set<string> {
+  const out = new Set<string>();
+  for (const l of lines) {
+    const m = /^\s*import\s+(?:type\s+)?(.+?)\s+from\s+['"]([^'"]+)['"]/.exec(l);
+    if (!m || isLocalSpecifier(cwd, m[2])) continue;
+    for (const part of m[1].replace(/[{}]/g, ',').split(',')) {
+      const name = part.trim().replace(/^\*\s+as\s+/, '').replace(/^.*\sas\s+/, '');
+      if (/^[A-Za-z_$][\w$]*$/.test(name)) out.add(name);
+    }
+  }
+  return out;
+}
+
 const warn = (x: Violation): Violation => ({ ...x, maxMode: 'warn' });
 
 // violation() scrubs line and paragraph separators from messages. They are harmless in a quoted comment, and the
@@ -116,8 +161,10 @@ export function checkGaming(ctx: CheckContext, files = listFiles(ctx.cwd)): Chec
       v.push(warn(violation('ARCH-7', owners[0], `imports ${h}, a test helper folder file, so test-folder code ships in production. Move it out of the helper folders or stop importing it.`, `helperimport:${h}`)));
   for (const f of [...product, ...shipped.keys()]) {
     const raw = readText(ctx.cwd, f).split('\n');
-    codeOnly(raw).forEach((line, i) => {
-      if (!matchesAny(f, cfg.architecture.testEnvAllow) && TEST_ENV.some((re) => re.test(line)))
+    const code = codeOnly(raw);
+    const aliasTest = envAliasTest(code);
+    code.forEach((line, i) => {
+      if (!matchesAny(f, cfg.architecture.testEnvAllow) && (TEST_ENV.some((re) => re.test(line)) || aliasTest?.test(line)))
         v.push(violation('ARCH-7', f, 'product code checks whether it runs under a test runner. Behave the same in tests and production.', `env:${raw[i].trim()}`, i + 1));
       if (!matchesAny(f, cfg.architecture.cliEntries) && EXIT.test(line))
         v.push(violation('ARCH-7', f, 'exits the process outside a CLI entry (architecture.cliEntries). Return or throw instead; an early exit can fake a green run.', `exit:${raw[i].trim()}`, i + 1));
@@ -125,7 +172,9 @@ export function checkGaming(ctx: CheckContext, files = listFiles(ctx.cwd)): Chec
   }
   for (const f of testish) {
     const lines = readText(ctx.cwd, f).split('\n');
-    const i = lines.findIndex((l) => EXPECT_EXTEND.test(l));
+    const library = libraryImports(lines, ctx.cwd);
+    // expect.extend(matchers) with matchers imported from a published package (the Testing Library recipe) adds nothing the owner wrote.
+    const i = lines.findIndex((l) => EXPECT_EXTEND.test(l) && !library.has(/expect\.extend\(\s*([A-Za-z_$][\w$]*)\s*\)/.exec(l)?.[1] ?? ''));
     if (i >= 0) v.push(violation('ARCH-7', f, 'expect.extend adds custom matchers that can redefine what passing means. Use built-in matchers.', 'extend', i + 1));
     if (!matchesAny(f, cfg.architecture.testEnvAllow))
       codeOnly(lines).forEach((line, n) => {
