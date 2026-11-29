@@ -17,10 +17,9 @@ describe('CONFIRM-01 confirm is human-only, bound to the reviewed digest, and ac
     expect(hookResponse('claude', r).stderr).toContain('agents may not');
   });
 
-  it('CONFIRM-01 still lets an agent run the read-only scan and review commands', () => {
+  it('CONFIRM-01 blocks confirm but still lets an agent run the read-only scan and proposals commands', () => {
     const root = repo().dir;
-    for (const command of ['npx guardrails scan', 'npx guardrails proposals', 'npx guardrails check']) {
-      expect(guard({ tool_name: 'Bash', tool_input: { command } }, { CLAUDE_PROJECT_DIR: root }).allow).toBe(true);
-    }
+    const allowed = (command: string) => guard({ tool_name: 'Bash', tool_input: { command } }, { CLAUDE_PROJECT_DIR: root }).allow;
+    expect(['npx guardrails scan', 'npx guardrails proposals', 'npx guardrails check', `npx guardrails confirm --accept recommended --digest ${digest}`].map(allowed)).toEqual([true, true, true, false]);
   });
 });

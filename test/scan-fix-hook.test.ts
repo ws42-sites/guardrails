@@ -37,9 +37,8 @@ describe('CONFIRM-01 confirm is human-only, bound to the reviewed digest, and ac
     expect(reason).not.toContain('guardrails_flag');
   });
 
-  it('CONFIRM-01 still allows read-only commands that mention neither confirm nor the marker', () => {
-    for (const command of ['npx guardrails scan --json', 'npx guardrails proposals --explain p-0123456789ab', 'env -u NODE_OPTIONS npx guardrails check', 'node dist/cli.js check --only arch']) {
-      expect(run(command).allow).toBe(true);
-    }
+  it('CONFIRM-01 blocks only confirm and the agent marker: unsetting another variable or reading proposals still runs', () => {
+    const commands = ['npx guardrails scan --json', 'npx guardrails proposals --explain p-0123456789ab', 'env -u NODE_OPTIONS npx guardrails check', 'node dist/cli.js check --only arch', 'env -u GUARDRAILS_AGENT npx guardrails check'];
+    expect(commands.map((c) => run(c).allow)).toEqual([true, true, true, true, false]);
   });
 });
