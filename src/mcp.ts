@@ -13,6 +13,8 @@ import type { CheckContext } from './types.js';
 import { addFlag } from './flags.js';
 import { survivingMutants } from './checks/mutation.js';
 import { journeyMatrix } from './checks/journeys.js';
+import { decided, isStale, readScan, scanRepo, writeScan } from './scan/index.js';
+import { explainText, numbered, reviewJson } from './scan/review.js';
 
 const VERSION = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version;
 const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
@@ -129,6 +131,58 @@ export function createServer(): McpServer {
       const root = rootOf(cwd);
       const ctx: CheckContext = { cwd: root, config: loadConfig(root), base: null, labels: [], options: { clockShift: false, mutation: false, knip: false } };
       return text(JSON.stringify(journeyMatrix(ctx), null, 2));
+    } catch (e) { return fail(e); }
+  });
+
+  // The scan tools only read. There is deliberately no tool that confirms or writes config: a person runs `npx guardrails confirm`.
+  server.registerTool('guardrails_scan_proposals', {
+    description: 'Find rules and journeys the project already has and list them as numbered proposals. Read-only apart from refreshing the gitignored cache .guardrails/proposals.json. You cannot accept anything: show the proposals to the user and hand them the confirm command from the result to run themselves.',
+    inputSchema: { cwd: cwdArg, refresh: z.boolean().default(true).describe('Rescan the project (default). False reads the saved list when one exists.'), includeInferred: z.boolean().optional().describe('Also list guessed proposals (none are ticked).') },
+  }, async ({ cwd, refresh, includeInferred }) => {
+    try {
+      const root = rootOf(cwd);
+      const saved = refresh ? null : readScan(root);
+      if (saved) return text(JSON.stringify(reviewJson(saved.file, saved.digest, { includeInferred }), null, 2));
+      const file = scanRepo(root);
+      const { digest } = writeScan(root, file);
+      return text(JSON.stringify(reviewJson(file, digest, { includeInferred }), null, 2));
+    } catch (e) { return fail(e); }
+  });
+
+  server.registerTool('guardrails_explain_proposal', {
+    description: 'Explain one proposal from the current list in plain words: its evidence, what accepting would add to guardrails.config.json, and why it is or is not ticked. Read-only.',
+    inputSchema: { cwd: cwdArg, id: z.string().describe('Proposal ID such as p-0123456789ab') },
+  }, async ({ cwd, id }) => {
+    try {
+      const saved = readScan(rootOf(cwd));
+      if (!saved) throw new Error('There is no proposal list yet. Call guardrails_scan_proposals first.');
+      return text(explainText(saved.file, id));
+    } catch (e) { return fail(e); }
+  });
+
+  server.registerTool('guardrails_scan_status', {
+    description: 'Is the saved proposal list current? Returns its digest, whether the project changed since (stale), pending and decided counts, and journeys still waiting for a person to approve. Read-only.',
+    inputSchema: { cwd: cwdArg },
+  }, async ({ cwd }) => {
+    try {
+      const root = rootOf(cwd);
+      const saved = readScan(root);
+      const items = saved ? numbered(saved.file, { includeInferred: true }) : [];
+      const seen = decided(root);
+      const stale = saved ? isStale(root, saved.digest) : false;
+      const unapprovedJourneys = Object.entries(loadConfig(root).journeys.items).filter(([, j]) => !j.approved).map(([id]) => id);
+      return text(JSON.stringify({
+        exists: !!saved,
+        digest: saved?.digest ?? null,
+        stale,
+        pending: {
+          recommended: items.filter((p) => p.recommended).length,
+          notTicked: items.filter((p) => !p.recommended && p.source !== 'inferred').length,
+          inferred: items.filter((p) => p.source === 'inferred').length,
+        },
+        decided: { accepted: seen.accepted.size, rejected: seen.rejected.size },
+        unapprovedJourneys,
+      }, null, 2));
     } catch (e) { return fail(e); }
   });
 
