@@ -27,6 +27,8 @@ interface Candidate {
   specs: string[];
   routes: string[];
   text: string;
+  /** Things that would make JRN-1 warn after approval; shown with the proposal so the owner fixes them first. */
+  warnings: string[];
 }
 
 const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
@@ -113,6 +115,11 @@ export const e2eJourneys: Producer = {
         const named = safe(top.replace(new RegExp(`^\\[?${g.id}\\]?[\\s:-]*`), ''), 200);
         const steps = g.tests.map((t) => ({ title: safe(t.title, 300), line: t.line })).filter((s) => s.title.length >= 3).slice(0, MAX_STEPS);
         if (!steps.length) continue;
+        const warnings: string[] = [];
+        const tagged = g.tests.filter((t) => t.title.includes(g.id as string)).length;
+        // JRN-1 wants exactly one e2e test titled with the ID, and only looks inside journeys.e2eGlobs.
+        if (tagged > 1) warnings.push(`${tagged} tests in this file carry ${g.id}, but JRN-1 needs exactly one: keep the ID on a single test before approving.`);
+        if (!matchesAny(file, cfg.journeys.e2eGlobs)) warnings.push(`JRN-1 only looks at files in journeys.e2eGlobs and this one is not covered: add "${file}" to journeys.e2eGlobs in guardrails.config.json before approving.`);
         candidates.push({
           id: g.id,
           title: named.length >= 10 ? named : `User completes the ${words(stem)} flow`,
@@ -121,6 +128,7 @@ export const e2eJourneys: Producer = {
           specs: specIds(g.tests.map((t) => t.title)).slice(0, 20),
           routes,
           text,
+          warnings,
         });
       }
     }
@@ -141,6 +149,7 @@ export const e2eJourneys: Producer = {
         tool: TOOL,
         // Slots are budgeted so a long path plus a long title still fits the schema's 300 units.
         title: clip(`Draft journey ${c.id}: "${clip(c.title, 80)}" from ${clip(sanitise(c.file, 120), 80)} (${plural(c.steps.length, 'test', 'tests')}). It lands unapproved; only a human approves journeys.`, 300),
+        ...(c.warnings.length ? { detail: clip(c.warnings.join(' '), 600) } : {}),
         evidence,
         fragment: { id: c.id, title: c.title, priority: 'P1', steps: c.steps.map((s) => s.title), specs: c.specs, routes: c.routes },
       });

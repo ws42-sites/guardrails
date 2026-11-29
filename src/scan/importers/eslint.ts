@@ -19,6 +19,30 @@ function plain(v: Lit): unknown {
   return v;
 }
 
+// "**/*", "**/*.ts" and "**/*.{ts,tsx}": the shapes typescript-eslint's flat config puts on a block of rules.
+const EVERY_FILE = /^\*\*\/\*(?:\.(\w+)|\.\{(\w+(?:,\w+)*)\})?$/;
+
+/** The globs of a "files" scope when every one is a whole-project shape (see EVERY_FILE); null for anything else. */
+function everyFileShapes(files: Lit | undefined): RegExpExecArray[] | null {
+  const list = Array.isArray(files) ? files : [files];
+  if (!list.length || !list.every((g): g is string => typeof g === 'string')) return null;
+  const shapes = list.map((g) => EVERY_FILE.exec(g));
+  return shapes.every((m): m is RegExpExecArray => m !== null) ? shapes : null;
+}
+
+/** True when a "files" scope reaches every one of these files, so the rule applies to them exactly as if it had no scope. */
+function filesCoverAll(files: Lit | undefined, checked: string[]): boolean {
+  const shapes = everyFileShapes(files);
+  return (
+    shapes !== null &&
+    checked.every((f) =>
+      shapes.some((m) => {
+        const exts = m[1] ? [m[1]] : m[2] ? m[2].split(',') : null;
+        return !exts || exts.includes(f.slice(f.lastIndexOf('.') + 1));
+      }))
+  );
+}
+
 const RULE_KEYS = [...IMPORT_RULES, ...SELF_ENFORCED];
 const IGNORE_KEYS = ['ignorePatterns', 'eslintIgnore', 'ignores', 'globalIgnores'];
 
@@ -124,7 +148,7 @@ export const eslintRules: Producer = {
       }
       // Files the team exempted from ESLint were never judged by its rule; each zone is compared with them below.
       const ex = readExemptions(ctx, base, found.hits);
-      const zones = (hit: Hit, opts: Lit | undefined) => {
+      const zones = (hit: Hit, opts: Lit | undefined, fileScopes: (Lit | undefined)[]) => {
         if (opts === undefined) return;
         if (!isPlainObject(opts) || opaqueOf(opts).length) return skip(hit, `The options of ${hit.key} are not plain data.`);
         const { zones: zoneList, basePath } = opts;
@@ -149,6 +173,11 @@ export const eslintRules: Producer = {
           if (typeof target === 'string') return refuse(target);
           const from = zonePaths(zone.from, bp);
           if (typeof from === 'string') return refuse(from);
+          // ESLint lints a zone's target; when it ignores every file there, the rule never ran and importing it would block what ESLint never did.
+          const checked = code.filter((f) => anyMatch([f], target));
+          // A "files" list such as **/*.ts only narrows the zone when it leaves out files the zone covers.
+          if (fileScopes.some((fs) => !filesCoverAll(fs, checked))) return refuse('its "files" list leaves out some of the files it checks, so it applies only to some files');
+          if (ex.globs.length && checked.length && checked.every((f) => anyMatch([f], ex.globs))) return refuse('ESLint ignores all of these files');
           const evidence = cite(ctx.cwd, file, span.line, span.endLine, text);
           if (!evidence) return;
           const name = `eslint:no-restricted-paths:${stableId(target, from)}`;
@@ -208,12 +237,14 @@ export const eslintRules: Producer = {
           skip(hit, `${hit.key} is set to warn, so ESLint keeps it as a warning.`);
           continue;
         }
-        if (// Only an object that carries rules (a flat entry or an override) can scope them; package.json's own "files" is not a scope.
-        hit.enclosing.some((keys) => keys.includes('rules') && keys.some((k) => SCOPE_KEYS.includes(k)))) {
+        // Only an object that carries rules (a flat entry or an override) can scope them; package.json's own "files" is not a scope.
+        const scoped = hit.enclosing.flatMap((keys, i) => (keys.includes('rules') && keys.some((k) => SCOPE_KEYS.includes(k)) ? [{ keys, files: hit.scopes[i]?.files }] : []));
+        // "ignores" or "excludedFiles" always narrow; a "files" list narrows unless it is a whole-project shape (checked per zone below).
+        if (scoped.some((x) => x.keys.some((k) => SCOPE_KEYS.includes(k) && k !== 'files') || everyFileShapes(x.files) === null)) {
           skip(hit, `${hit.key} applies only to some files ("files" or "ignores" narrows it), so it is not imported.`);
           continue;
         }
-        zones(hit, Array.isArray(v) ? v[1] : undefined);
+        zones(hit, Array.isArray(v) ? v[1] : undefined, scoped.map((x) => x.files));
       }
     }
     return { proposals, skipped, notes, partial };

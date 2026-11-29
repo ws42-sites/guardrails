@@ -2,6 +2,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { run } from './runner.js';
 import { toJson, toMarkdown, toText } from './report.js';
@@ -13,8 +14,8 @@ import type { CheckContext } from './types.js';
 import { addFlag } from './flags.js';
 import { survivingMutants } from './checks/mutation.js';
 import { journeyMatrix } from './checks/journeys.js';
-import { decided, isStale, readScan, scanRepo, writeScan } from './scan/index.js';
-import { explainText, numbered, reviewJson } from './scan/review.js';
+import { decided, isStaleAsync, mdOnly, readScan, scanRepoAsync, writeScan } from './scan/index.js';
+import { explainText, numbered, reviewJson, type ReviewJson } from './scan/review.js';
 
 const VERSION = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version;
 const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
@@ -22,11 +23,50 @@ const fail = (e: unknown) => ({ ...text(`error: ${e instanceof Error ? e.message
 const cwdArg = z.string().optional().describe('Project root. Defaults to the server working directory (or GUARDRAILS_CWD).');
 const rootOf = (cwd?: string) => cwd ?? process.env.GUARDRAILS_CWD ?? process.cwd();
 
+const git = (cwd: string, ...args: string[]): string | null => {
+  try {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * The ref diff mode compares against when the agent passes none: origin/<baseBranch>, else <baseBranch>, unless HEAD is that branch.
+ * Without it a deleted or weakened test looks fine locally and fails only in CI.
+ */
+export function defaultBase(root: string): { base: string | null; note: string } {
+  const off = (why: string) => ({ base: null, note: `diff mode: off (${why}). Deleted or weakened tests, baseline growth and new dependencies are not checked; pass base to turn it on.` });
+  let branch: string;
+  try {
+    branch = loadConfig(root).baseBranch;
+  } catch {
+    return off('the config could not be read');
+  }
+  if (git(root, 'rev-parse', '--abbrev-ref', 'HEAD') === branch) return off(`you are on the base branch ${branch}`);
+  for (const ref of [`origin/${branch}`, branch]) {
+    if (git(root, 'rev-parse', '--verify', '--quiet', `refs/${ref.startsWith('origin/') ? 'remotes' : 'heads'}/${ref}`)) return { base: ref, note: `diff mode: ${ref} (the configured base branch; pass base to compare with something else)` };
+  }
+  return off(`the base branch ${branch} was not found`);
+}
+
+/** Biggest proposal list one tool response carries; the rest stay in the saved file and the CLI. */
+export const MAX_ITEMS = 50;
+function capItems(j: ReviewJson): ReviewJson & { itemsOmitted?: number; omittedNote?: string } {
+  if (j.items.length <= MAX_ITEMS) return j;
+  const n = j.items.length - MAX_ITEMS;
+  // The ready-made commands cover every proposal, including the hidden ones, so withhold them: a person must not accept items nobody showed them.
+  return {
+    ...j, items: j.items.slice(0, MAX_ITEMS), itemsOmitted: n, commands: { recommended: null, pickExample: null },
+    omittedNote: `${n} more proposals are not shown here. The confirm commands are left out because "recommended" would also accept the hidden ones. Ask the user to run "npx guardrails proposals" to see all of them.`,
+  };
+}
+
 export function createServer(): McpServer {
   const server = new McpServer({ name: 'guardrails', version: VERSION });
 
   server.registerTool('guardrails_check', {
-    description: 'Run the guardrails checks (docs, tests, ESLint bans, architecture). Call before every commit. Returns PASS/FAIL with what to fix.',
+    description: 'Run the guardrails checks (docs, tests, ESLint bans, architecture). Call before every commit. Returns PASS/FAIL with what to fix. Without base it compares with the configured base branch (origin/<baseBranch>, else <baseBranch>) and says which; on the base branch itself diff mode is off and the output says so.',
     inputSchema: {
       cwd: cwdArg,
       base: z.string().optional().describe('Git ref for diff mode (e.g. origin/main). Enables budget, weakening and new-dependency checks.'),
@@ -35,8 +75,11 @@ export function createServer(): McpServer {
     },
   }, async ({ cwd, base, only, clockShift }) => {
     try {
-      const r = await run({ cwd: rootOf(cwd), base: base ?? null, only, clockShift, knip: !only || only.includes('arch') });
-      return text(toText(r));
+      const root = rootOf(cwd);
+      const chosen = base === undefined ? defaultBase(root) : { base, note: `diff mode: ${base} (as asked)` };
+      const r = await run({ cwd: root, base: chosen.base, only, clockShift, knip: !only || only.includes('arch') });
+      return text(`${chosen.note}
+${toText(r)}`);
     } catch (e) { return fail(e); }
   });
 
@@ -136,16 +179,18 @@ export function createServer(): McpServer {
 
   // The scan tools only read. There is deliberately no tool that confirms or writes config: a person runs `npx guardrails confirm`.
   server.registerTool('guardrails_scan_proposals', {
-    description: 'Find rules and journeys the project already has and list them as numbered proposals. Read-only apart from refreshing the gitignored cache .guardrails/proposals.json. You cannot accept anything: show the proposals to the user and hand them the confirm command from the result to run themselves.',
+    description: 'Find rules and journeys the project already has and list them as numbered proposals (at most 50 are returned; the result says how many were left out). Read-only apart from refreshing the gitignored cache .guardrails/proposals.json. You cannot accept anything: show the proposals to the user and hand them the confirm command from the result to run themselves.',
     inputSchema: { cwd: cwdArg, refresh: z.boolean().default(true).describe('Rescan the project (default). False reads the saved list when one exists.'), includeInferred: z.boolean().optional().describe('Also list guessed proposals (none are ticked).') },
   }, async ({ cwd, refresh, includeInferred }) => {
     try {
       const root = rootOf(cwd);
       const saved = refresh ? null : readScan(root);
-      if (saved) return text(JSON.stringify(reviewJson(saved.file, saved.digest, { includeInferred }), null, 2));
-      const file = scanRepo(root);
+      const opts = { includeInferred, mdOnly: mdOnly(root) };
+      if (saved) return text(JSON.stringify(capItems(reviewJson(saved.file, saved.digest, opts)), null, 2));
+      // The async scan hands the event loop back between producers, so the server keeps answering while it works.
+      const file = await scanRepoAsync(root);
       const { digest } = writeScan(root, file);
-      return text(JSON.stringify(reviewJson(file, digest, { includeInferred }), null, 2));
+      return text(JSON.stringify(capItems(reviewJson(file, digest, opts)), null, 2));
     } catch (e) { return fail(e); }
   });
 
@@ -169,7 +214,7 @@ export function createServer(): McpServer {
       const saved = readScan(root);
       const items = saved ? numbered(saved.file, { includeInferred: true }) : [];
       const seen = decided(root);
-      const stale = saved ? isStale(root, saved.digest) : false;
+      const stale = saved ? await isStaleAsync(root, saved.digest) : false;
       const unapprovedJourneys = Object.entries(loadConfig(root).journeys.items).filter(([, j]) => !j.approved).map(([id]) => id);
       return text(JSON.stringify({
         exists: !!saved,

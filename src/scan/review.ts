@@ -5,6 +5,8 @@ import { SCAN_PRODUCER, type Evidence, type Proposal, type ScanFile } from './sc
 // Proposals.json is a local file an agent could have edited: repo-derived text is cleaned again at render time.
 export interface ReviewOpts {
   includeInferred?: boolean;
+  /** The project has guardrails.md only; confirm cannot write it, so no confirm command is offered. */
+  mdOnly?: boolean;
 }
 
 const CONFIRM = 'npx guardrails confirm';
@@ -31,7 +33,7 @@ export interface ReviewJson {
   items: ReviewItem[];
   hiddenInferred: number;
   skipped: { tool: string; path: string; line: number; reason: string }[];
-  commands: { recommended: string | null; pickExample: string };
+  commands: { recommended: string | null; pickExample: string | null };
   humanOnly: true;
   instructions: string;
 }
@@ -83,7 +85,10 @@ export function reviewText(file: ScanFile, digest: string, opts: ReviewOpts = {}
   if (file.skipped.length) out.push('', 'Left in their own tool (not turned into Guardrails rules):', ...file.skipped.map((s) => `  ${clean(s.evidence.path, 512)} line ${s.evidence.line}: ${clean(s.reason)}`));
   if (file.partial) out.push('', 'This list may be incomplete: some files could not be read or are not supported yet.');
   if (file.notes.length) out.push('', 'Notes:', ...file.notes.map((x) => `  ${clean(x)}`));
-  if (items.length) {
+  if (items.length && opts.mdOnly) {
+    // confirm would refuse to write, so printing its command only sends a first-time user into an error.
+    out.push('', 'Confirm cannot add these: this project only has guardrails.md. Add the rules you want to guardrails.md by hand, or create guardrails.config.json first.');
+  } else if (items.length) {
     // A recommended command with nothing recommended would only write an empty log line.
     if (items.some((p) => p.recommended)) out.push('', 'To turn on the recommended items:', `  ${confirmCommand(digest, 'recommended')}`);
     out.push('', 'To pick specific ones by ID:', `  ${pickExample(items, digest)}`);
@@ -165,7 +170,9 @@ export function reviewJson(file: ScanFile, digest: string, opts: ReviewOpts = {}
     })),
     hiddenInferred: hiddenCount(file, opts),
     skipped: file.skipped.map((s) => ({ tool: clean(s.tool, 60), path: clean(s.evidence.path, 512), line: s.evidence.line, reason: clean(s.reason) })),
-    commands: { recommended: ps.some((p) => p.recommended) ? confirmCommand(digest, 'recommended') : null, pickExample: pickExample(ps, digest) },
+    commands: opts.mdOnly
+      ? { recommended: null, pickExample: null }
+      : { recommended: ps.some((p) => p.recommended) ? confirmCommand(digest, 'recommended') : null, pickExample: pickExample(ps, digest) },
     humanOnly: true,
     instructions: INSTRUCTIONS,
   };

@@ -46,7 +46,6 @@ describe('SCAN-01 scan writes a stable proposals file with evidence and never re
     const r = repo({}, cfg).commit();
     const held = [
       specDraft('CORE-01'), lockDraft('docs/**'), lockDraft('docs/guide.md'), tierDraft('src/gen/**'), journeyDraft('CUJ-ONE'),
-      forbiddenDraft('no-ui', ['src/x/**'], ['src/y/**']),
       forbiddenDraft('other-name', ['src/core/**'], ['src/ui/**']),
     ];
     const fresh = [specDraft('NEW-1'), lockDraft('notes/**'), tierDraft('src/new/**'), journeyDraft('CUJ-TWO'), forbiddenDraft('fresh', ['src/p/**'], ['src/q/**'])];

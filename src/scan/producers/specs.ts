@@ -1,8 +1,10 @@
+import { statSync } from 'node:fs';
+import { join } from 'node:path';
 import { inventory } from '../../inventory.js';
 import { BRIDGED, bridgedLanguage, ropelineBinary, runRopeline, type Bridged, type RopelineFile } from '../../ropeline.js';
 import { SOURCE_EXT, isE2eFile, isTestFile, matchesAny } from '../../util.js';
 import { cite, readRepoText, safeRepoFile, sanitise } from '../evidence.js';
-import type { Draft, Evidence, Producer, ProducerResult, ScanContext } from '../schema.js';
+import { sha256, type Draft, type Evidence, type Producer, type ProducerResult, type ScanContext } from '../schema.js';
 
 // Spec IDs that tests already use are the strongest observed signal: a human wrote them in a test title.
 const TOOL = 'test titles';
@@ -27,6 +29,29 @@ interface Found {
   /** A title or doc comment names it. False when it was only decoded from a function or suite name. */
   explicit: boolean;
 }
+
+// One ropeline read per unchanged set of files, so repeated scans in a long-lived server do not each launch the binary.
+const ropelineMemo = new Map<string, RopelineFile[]>();
+function readRopeline(bin: string, cwd: string, candidates: string[]): RopelineFile[] {
+  const stampOf = candidates.map((f) => {
+    const st = statSync(join(cwd, f), { throwIfNoEntry: false });
+    return `${f}:${st?.size ?? -1}:${st?.mtimeMs ?? -1}`;
+  });
+  const key = `${bin}\0${cwd}\0${sha256(stampOf.join('\0'))}`;
+  const hit = ropelineMemo.get(key);
+  if (hit) return hit;
+  const files = runRopeline(bin, cwd);
+  // Keep only the newest few: each entry is a whole repo's tests.
+  if (ropelineMemo.size >= 4) ropelineMemo.delete(ropelineMemo.keys().next().value as string);
+  ropelineMemo.set(key, files);
+  return files;
+}
+
+/**
+ * Names like SHA-256 or UTF-16 look like spec IDs but are not. An ID is pre-ticked only when more than one test uses it, it is
+ * zero-padded the way spec IDs usually are (CORE-01), or its prefix already belongs to a spec in the config.
+ */
+const looksLikeSpec = (id: string, tests: number, known: Set<string>): boolean => tests >= 2 || /-0\d+$/.test(id) || known.has(id.slice(0, id.lastIndexOf('-')).toUpperCase());
 
 const leadId = (title: string): string | null => LEAD_ID.exec(`${title.trimStart()} `)?.[1] ?? null;
 
@@ -134,7 +159,7 @@ export const testSpecs: Producer = {
       if (!bin) notes.push(`${langs} tests were not read because ropeline is not installed, so spec IDs used only there are not proposed.`);
       else
         try {
-          files = runRopeline(bin, ctx.cwd);
+          files = readRopeline(bin, ctx.cwd, candidates);
         } catch (e) {
           notes.push(`${langs} tests were not read because ropeline failed: ${sanitise((e as Error).message.split('\n')[0], 120)}.`);
         }
@@ -154,6 +179,7 @@ export const testSpecs: Producer = {
       }
     }
 
+    const knownPrefixes = new Set(Object.keys(cfg.specs.items).map((k) => k.slice(0, k.lastIndexOf('-')).toUpperCase()));
     const proposals: Draft[] = [];
     const texts = new Map<string, string | null>();
     for (const id of [...found.keys()].sort()) {
@@ -172,12 +198,17 @@ export const testSpecs: Producer = {
         if (e) evidence.push(fit(e));
       }
       if (!evidence.length) continue;
-      const guess = f.explicit ? '' : ' The ID was decoded from a test name, so check it is a real spec ID first.';
+      const ticked = f.explicit && looksLikeSpec(id, f.tests, knownPrefixes);
+      const guess = !f.explicit
+        ? ' The ID was decoded from a test name, so check it is a real spec ID first.'
+        : ticked
+          ? ''
+          : ' It is not pre-ticked: one test uses it and it does not look like this project\'s IDs, so it may be the name of something else (like SHA-256).';
       proposals.push({
         kind: 'spec',
         source: 'observed',
         confidence: f.explicit ? 'high' : 'low',
-        recommended: f.explicit,
+        recommended: ticked,
         tool: TOOL,
         title: clip(`Add spec ${id} (tier T2): "${clip(behaviour, 150)}". ${plural(f.tests, 'test already uses', 'tests already use')} it.`, 300),
         detail: `T2 is a safe default tier; after confirming, raise it to T1 in guardrails.config.json if breaking this behaviour would be serious.${guess}`,
