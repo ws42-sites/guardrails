@@ -16,8 +16,9 @@ mod tests_list;
 pub use args::{Command, MapArgs, TestsArgs, UsageError, parse};
 pub use map::{FORMAT, map};
 pub use scratch::Scratch;
-pub use tests_list::{TESTS_FORMAT, list_tests};
+pub use tests_list::{TESTS_FORMAT, list_tests, tests_json};
 
+use ropeline_index::SourceError;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
@@ -48,6 +49,7 @@ tests lists every test the folder declares in Rust, Python, Go, JavaScript or Ty
 with the spec ID each one names and where that ID came from (title, doc, name or suite).
 Options for tests:
   --pretty     Indent the JSON
+A very large folder is cut short at 200,000 tests; the output then has truncated set to true.
 ";
 
 /// Runs one command line (without the program name) and returns the exit status.
@@ -119,26 +121,32 @@ const TESTS_STACK_BYTES: usize = 64 << 20;
 
 fn tests_to_json(request: &TestsArgs) -> Result<String, String> {
     let folder = request.folder.clone();
+    let pretty = request.pretty;
     let listed = std::thread::Builder::new()
         .name("ropeline-tests".into())
         .stack_size(TESTS_STACK_BYTES)
-        .spawn(move || list_tests(&folder))
+        .spawn(move || {
+            // Compact output is written straight from the inventory; only the pretty form pays for
+            // a `Value` tree.
+            if pretty {
+                list_tests(&folder).and_then(|value| {
+                    serde_json::to_string_pretty(&value)
+                        .map_err(|error| SourceError::new("ValueError", error.to_string()))
+                })
+            } else {
+                tests_json(&folder)
+            }
+        })
         .map_err(|error| format!("could not start reading the tests: {error}"))?
         .join()
         .map_err(|_| "reading the tests stopped unexpectedly".to_owned())?;
-    let value = listed.map_err(|error| {
+    listed.map_err(|error| {
         format!(
             "could not read the tests in {}: {}",
             request.folder.display(),
             error.message
         )
-    })?;
-    let text = if request.pretty {
-        serde_json::to_string_pretty(&value)
-    } else {
-        serde_json::to_string(&value)
-    };
-    text.map_err(|error| format!("could not encode the tests: {error}"))
+    })
 }
 
 #[cfg(test)]

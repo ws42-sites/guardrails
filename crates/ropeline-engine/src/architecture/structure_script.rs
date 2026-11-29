@@ -26,8 +26,10 @@ fn field<'t>(node: Node<'t>, name: &str) -> Option<Node<'t>> {
     node.child_by_field_name(name)
 }
 
-fn parent_kind(node: Node<'_>) -> &str {
-    node.parent().map_or("", |parent| parent.kind())
+/// The kind of a node's parent, or empty at the root. The parent is carried down from the walk:
+/// `Node::parent` searches from the root, so asking it per node is quadratic in nesting depth.
+fn kind_of<'t>(parent: Option<Node<'t>>) -> &'t str {
+    parent.map_or("", |parent| parent.kind())
 }
 
 fn is_binding_identifier(node: Node<'_>) -> bool {
@@ -42,19 +44,24 @@ pub fn script_facts(language: &str, data: &[u8]) -> Result<Value, PyError> {
     let tree = parse_tree(language, data)
         .map_err(|error| PyError::new("RuntimeError", error.to_string()))?;
     let root = tree.root_node();
-    let mut nodes: Vec<Node<'_>> = Vec::new();
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        nodes.push(node);
-        pending.extend(named_children(node).into_iter().rev());
+    // Every named node in depth-first source order, each with its parent.
+    let mut nodes: Vec<(Node<'_>, Option<Node<'_>>)> = Vec::new();
+    let mut pending = vec![(root, None)];
+    while let Some((node, parent)) = pending.pop() {
+        nodes.push((node, parent));
+        pending.extend(
+            named_children(node)
+                .into_iter()
+                .rev()
+                .map(|child| (child, Some(node))),
+        );
     }
     let source = Source { data };
     let text_of = |node: Option<Node<'_>>| source.text(node);
 
     let mut bindings = Counter::default();
     let mut aliases: HashMap<String, String> = HashMap::new();
-    for node in &nodes {
-        let node = *node;
+    for &(node, parent) in &nodes {
         let kind = node.kind();
         if matches!(
             kind,
@@ -85,7 +92,7 @@ pub fn script_facts(language: &str, data: &[u8]) -> Result<Value, PyError> {
         }
         if kind == "identifier"
             && matches!(
-                parent_kind(node),
+                kind_of(parent),
                 "formal_parameters" | "rest_pattern" | "arrow_function"
             )
         {
@@ -109,7 +116,7 @@ pub fn script_facts(language: &str, data: &[u8]) -> Result<Value, PyError> {
         }
         let pattern_in_parameter = matches!(kind, "object_pattern" | "array_pattern")
             && matches!(
-                parent_kind(node),
+                kind_of(parent),
                 "formal_parameters" | "required_parameter" | "optional_parameter"
             );
         if kind == "catch_clause" || pattern_in_parameter {
@@ -126,7 +133,7 @@ pub fn script_facts(language: &str, data: &[u8]) -> Result<Value, PyError> {
         }
     }
 
-    for node in &nodes {
+    for (node, _) in &nodes {
         if node.kind() != "variable_declarator" {
             continue;
         }
@@ -147,9 +154,9 @@ pub fn script_facts(language: &str, data: &[u8]) -> Result<Value, PyError> {
     }
 
     let mut local_functions: HashSet<String> = HashSet::new();
-    for node in &nodes {
+    for (node, parent) in &nodes {
         if node.kind() == "function_declaration"
-            && matches!(parent_kind(*node), "program" | "export_statement")
+            && matches!(kind_of(*parent), "program" | "export_statement")
         {
             let name = text_of(field(*node, "name"))?;
             if bindings.get(&name) == 1 {
@@ -157,7 +164,7 @@ pub fn script_facts(language: &str, data: &[u8]) -> Result<Value, PyError> {
             }
         }
     }
-    for node in &nodes {
+    for (node, _) in &nodes {
         if node.kind() == "call_expression" && text_of(field(*node, "function"))? == "eval" {
             local_functions.clear();
             break;
@@ -167,12 +174,11 @@ pub fn script_facts(language: &str, data: &[u8]) -> Result<Value, PyError> {
     let mut declarations: Vec<Value> = Vec::new();
     let mut relations: Vec<Value> = Vec::new();
     let mut effects: Vec<Value> = Vec::new();
-    for node in &nodes {
-        let node = *node;
+    for &(node, parent) in &nodes {
         let kind = node.kind();
         let mut name = text_of(field(node, "name"))?;
         let line = node.start_position().row + 1;
-        let exported = parent_kind(node) == "export_statement";
+        let exported = kind_of(parent) == "export_statement";
         if matches!(kind, "class_declaration" | "interface_declaration") {
             let mut methods: Vec<String> = Vec::new();
             for member in descendants(field(node, "body")) {
@@ -219,8 +225,8 @@ pub fn script_facts(language: &str, data: &[u8]) -> Result<Value, PyError> {
             "function_declaration" | "method_definition" | "arrow_function"
         ) {
             if name.is_empty()
-                && parent_kind(node) == "variable_declarator"
-                && let Some(parent) = node.parent()
+                && kind_of(parent) == "variable_declarator"
+                && let Some(parent) = parent
             {
                 name = text_of(field(parent, "name"))?;
             }
