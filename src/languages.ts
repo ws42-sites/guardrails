@@ -4,6 +4,8 @@ export const UNREAD_EXT: Record<string, string> = {
   py: 'Python', rs: 'Rust', go: 'Go', java: 'Java', kt: 'Kotlin', kts: 'Kotlin', scala: 'Scala', cs: 'C#', rb: 'Ruby',
   php: 'PHP', swift: 'Swift', dart: 'Dart', ex: 'Elixir', exs: 'Elixir',
   c: 'C/C++', h: 'C/C++', cc: 'C/C++', cpp: 'C/C++', cxx: 'C/C++', hpp: 'C/C++', hh: 'C/C++',
+  // Single-file components carry script blocks the code rules never open.
+  vue: 'Vue', svelte: 'Svelte', astro: 'Astro',
 };
 
 /** Language names as CHECK-1 prints them, in table order without repeats. */

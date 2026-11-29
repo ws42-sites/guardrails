@@ -38,6 +38,9 @@ export function isSkippedPath(file: string): boolean {
   return file.split(/[/\\]/).some((part) => SKIP_DIRS.has(part));
 }
 
+/** Never source, tracked or not: git internals and installed dependencies. */
+export const isAlwaysSkipped = (file: string): boolean => file.split(/[/\\]/).some((part) => part === '.git' || part === 'node_modules');
+
 export function walk(cwd: string, dir = ''): string[] {
   const out: string[] = [];
   const abs = join(cwd, dir);
@@ -51,11 +54,18 @@ export function walk(cwd: string, dir = ''): string[] {
   return out;
 }
 
-/** Files git tracks (plus untracked, not ignored). Falls back to a walk outside git. */
+const nul = (out: string): string[] => out.split('\0').filter(Boolean);
+
+/**
+ * Files git tracks (plus untracked, not ignored). Falls back to a walk outside git.
+ * Generated-folder names (build, dist, reports...) only hide untracked files: tracked files there are real source.
+ * -z keeps non-ASCII names intact; git otherwise quotes and octal-escapes them and they would be dropped.
+ */
 export function listFiles(cwd: string): string[] {
   try {
-    const out = execFileSync('git', ['ls-files', '-co', '--exclude-standard'], { cwd, encoding: 'utf8', maxBuffer: 64 << 20 });
-    return out.split('\n').filter((f) => f && !isSkippedPath(f) && existsSync(join(cwd, f)));
+    const tracked = nul(git(cwd, ['ls-files', '-z'])).filter((f) => !isAlwaysSkipped(f));
+    const untracked = nul(git(cwd, ['ls-files', '-z', '--others', '--exclude-standard'])).filter((f) => !isSkippedPath(f));
+    return [...tracked, ...untracked].filter((f) => existsSync(join(cwd, f)));
   } catch {
     return walk(cwd);
   }
@@ -65,8 +75,18 @@ export const readText = (cwd: string, f: string): string => readFileSync(join(cw
 export const lineCount = (text: string): number => (text === '' ? 0 : text.replace(/\n$/, '').split('\n').length);
 export const fingerprint = (...parts: string[]): string => createHash('sha1').update(parts.join('\u0000')).digest('hex').slice(0, 12);
 
+/**
+ * File names come from the repo, which is untrusted. Git lists them intact (-z), so strip terminal escapes, bidi
+ * overrides and other invisible or control characters before a name reaches CI logs, PR comments or --json.
+ * Messages keep their own newlines and tabs; a file name never keeps any.
+ */
+const HOSTILE = /\u001b\[[0-9;?]*[ -/]*[@-~]|[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufe00-\ufe0f\ufff9-\ufffb\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu;
+export const scrubName = (name: string): string => name.replace(HOSTILE, ' ');
+const scrubMessage = (text: string): string => text.replace(HOSTILE, (c) => (c === '\n' || c === '\t' ? c : ' '));
+
+// The fingerprint keeps the raw name so baselines stay stable and two hostile names never collapse into one.
 export function violation(rule: string, file: string, message: string, key: string, line?: number): Violation {
-  return { rule, file, line, message, fingerprint: fingerprint(rule, file, key) };
+  return { rule, file: scrubName(file), line, message: scrubMessage(message), fingerprint: fingerprint(rule, file, key) };
 }
 
 export const SOURCE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts)$/;
@@ -87,10 +107,15 @@ export function tierOf(cfg: GuardrailsConfig, f: string): Tier {
 }
 
 // ---- git ----
+/** A ref that starts with '-' would be read by git as an option (for example --output=<file>). */
+export const isSafeRef = (ref: string): boolean => ref !== '' && !ref.startsWith('-');
+
 export function git(cwd: string, args: string[]): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 128 << 20, stdio: ['ignore', 'pipe', 'pipe'] });
+  // quotePath=false: non-ASCII names come back as-is, not as quoted octal escapes that match no file.
+  return execFileSync('git', ['-c', 'core.quotePath=false', ...args], { cwd, encoding: 'utf8', maxBuffer: 128 << 20, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 export function mergeBase(cwd: string, base: string): string {
+  if (!isSafeRef(base)) throw new Error(`invalid base ref "${base}": it must not be empty or start with "-"`);
   try {
     return git(cwd, ['merge-base', base, 'HEAD']).trim();
   } catch {
@@ -98,6 +123,7 @@ export function mergeBase(cwd: string, base: string): string {
   }
 }
 export function showAt(cwd: string, ref: string, file: string): string | null {
+  if (!isSafeRef(ref)) return null;
   try {
     return git(cwd, ['show', `${ref}:${file}`]);
   } catch {
@@ -105,8 +131,9 @@ export function showAt(cwd: string, ref: string, file: string): string | null {
   }
 }
 export function filesAt(cwd: string, ref: string): string[] {
+  if (!isSafeRef(ref)) return [];
   try {
-    return git(cwd, ['ls-tree', '-r', '--name-only', ref]).split('\n').filter(Boolean);
+    return nul(git(cwd, ['ls-tree', '-r', '-z', '--name-only', ref]));
   } catch {
     return [];
   }
@@ -122,7 +149,8 @@ export interface FileDiff {
 /** Working tree (including uncommitted changes) vs merge-base(base, HEAD). */
 export function diffAgainst(cwd: string, base: string): Record<string, FileDiff> {
   const mb = mergeBase(cwd, base);
-  const out = git(cwd, ['diff', '-U0', '--no-color', '--no-renames', mb]);
+  // --text: a .gitattributes "-diff" or "binary" entry must not turn real hunks into "Binary files differ".
+  const out = git(cwd, ['diff', '-U0', '--no-color', '--no-renames', '--text', '--no-textconv', '--no-ext-diff', mb, '--']);
   const files: Record<string, FileDiff> = {};
   let cur: FileDiff | null = null;
   let oldPath: string | null = null;
@@ -163,7 +191,7 @@ export function diffAgainst(cwd: string, base: string): Record<string, FileDiff>
   }
   // Untracked files are not in `git diff`; count them as added.
   try {
-    for (const f of git(cwd, ['ls-files', '--others', '--exclude-standard']).split('\n').filter((f) => f && !isSkippedPath(f))) {
+    for (const f of nul(git(cwd, ['ls-files', '-z', '--others', '--exclude-standard'])).filter((f) => !isSkippedPath(f))) {
       if (!files[f] && existsSync(join(cwd, f))) {
         const added = readText(cwd, f).replace(/\n$/, '').split('\n');
         files[f] = { added, addedLines: added.map((_, i) => i + 1), removed: [], status: 'added' };
@@ -172,6 +200,7 @@ export function diffAgainst(cwd: string, base: string): Record<string, FileDiff>
   } catch {
     /* not a git repo */
   }
-  for (const f of Object.keys(files)) if (isSkippedPath(f)) delete files[f];
+  // Tracked files under build/, dist/ and the like are source; only dependencies and git internals are skipped.
+  for (const f of Object.keys(files)) if (isAlwaysSkipped(f)) delete files[f];
   return files;
 }
