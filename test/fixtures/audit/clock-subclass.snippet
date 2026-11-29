@@ -1,0 +1,9 @@
+class Stamp extends Date { label() { return 'stamp'; } }
+const s = new Stamp();
+const f = new Intl.DateTimeFormat('en', { year: 'numeric' });
+console.log(JSON.stringify({
+  proto: Object.getPrototypeOf(s) === Stamp.prototype,
+  method: typeof s.label,
+  year: s.getFullYear() === new Date().getFullYear(),
+  sameFormat: f.format === f.format,
+}));
