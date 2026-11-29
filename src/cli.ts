@@ -30,6 +30,7 @@ import { runJourneys, scaffoldJourneys } from './cuj-commands.js';
 import { importJourneys } from './journeys-import.js';
 import { journeyMatrix } from './checks/journeys.js';
 import { listFiles } from './util.js';
+import { runConfirm, runProposals, runScan } from './scan/cli.js';
 
 const HELP = `guardrails <command> [options]
 
@@ -44,6 +45,9 @@ Commands
   shard --shard i/n [--e2e] [--glob g] [--run "<cmd>"]   Test files for shard i of n, balanced by size; --run appends them to <cmd>
   init runbook         Scaffold RUNBOOK.md, stub deploy/deploy:preview/rollback/smoke/secrets:check scripts, enable RUN-1..4
   check                Run all checks. Exit 1 on blocking findings.
+  scan [--json] [--all]   Find rules and journeys the project already has and save them as proposals in .guardrails/proposals.json (a local cache). Read-only: changes no tracked file
+  proposals [--json] [--explain <id>] [--include-inferred]   Show what scan found, in plain words, with evidence and the exact confirm command
+  confirm [--accept <ids|recommended>] [--reject <ids>] [--digest <hex>] [--by <name>]   Humans only: the one command that writes accepted proposals into guardrails.config.json
   review [--base ref] [--report file] [--shard i/n] [--format text|json]   Independent review; check --review enables it in checks.
   report               Run checks and print a report (--format text|json|markdown); --report <file> re-renders a saved JSON report without re-running
   provenance record --report f [--head sha] [--events f] [--comments f] [--out f] [--format json|markdown]
@@ -84,6 +88,14 @@ Options
   --cwd <dir>          Project root (default: current directory)
   --owner <@handle>    init: CODEOWNERS owner
   --preset <name>      init: site scaffold or starter journey drafts (small-business)
+  --json               scan, proposals: machine-readable output
+  --all                scan: include proposals a person rejected before
+  --explain <id>       proposals: explain one proposal
+  --include-inferred   proposals: also show guesses
+  --accept <ids>       confirm: comma list of IDs, or recommended
+  --reject <ids>       confirm: comma list of IDs to stop proposing
+  --digest <hex>       confirm: digest printed by npx guardrails proposals
+  --by <name>          confirm, journeys approve: who decided (default: git user.name)
   --force              init: overwrite files; baseline: record all current violations
   --verbose            Show every finding
   -h, --help           Show help without running the command`;
@@ -113,6 +125,7 @@ function parseCliArgs() {
       sitemap: { type: 'boolean' }, 'require-contact': { type: 'boolean' },
       base: { type: 'string' }, labels: { type: 'string' }, 'clock-shift': { type: 'boolean' }, mutation: { type: 'boolean' },
       'no-knip': { type: 'boolean' }, 'no-check': { type: 'boolean' }, only: { type: 'string' }, format: { type: 'string' }, cwd: { type: 'string' },
+      json: { type: 'boolean' }, all: { type: 'boolean' }, explain: { type: 'string' }, 'include-inferred': { type: 'boolean' }, accept: { type: 'string' }, reject: { type: 'string' }, digest: { type: 'string' },
       owner: { type: 'string' }, force: { type: 'boolean' }, verbose: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
       lines: { type: 'string' }, file: { type: 'string' }, mutate: { type: 'string' },
       'fails-on-base': { type: 'boolean' }, specs: { type: 'string' }, agent: { type: 'string' }, dir: { type: 'string' },
@@ -134,7 +147,7 @@ async function main(): Promise<number> {
   if (cmd !== 'labels' && SUBCOMMANDS[cmd] && arg && !SUBCOMMANDS[cmd].includes(arg)) return usageError(`Unknown ${cmd} subcommand: ${arg}.`, cmd);
   const variadic = ['smoke', 'secrets-check', 'flag', 'ledger', 'journeys', 'labels'];
   if (!variadic.includes(cmd) && rest.length) return usageError(`Unexpected argument: ${rest[0]}.`, cmd);
-  const noArguments = ['doctor', 'affected', 'check-tests', 'shard', 'check', 'report', 'review', 'baseline', 'specs', 'evaluate', 'mutants', 'hook-guard', 'holdout'];
+  const noArguments = ['doctor', 'affected', 'check-tests', 'shard', 'check', 'report', 'review', 'scan', 'proposals', 'confirm', 'baseline', 'specs', 'evaluate', 'mutants', 'hook-guard', 'holdout'];
   if (noArguments.includes(cmd) && arg) return usageError(`Unexpected argument: ${arg}.`, cmd);
   if (['provenance', 'ledger', 'feedback', 'telemetry'].includes(cmd) && !arg) return usageError(`${cmd}: a subcommand is required.`, cmd);
   const cwd = values.cwd ?? process.cwd();
@@ -234,7 +247,7 @@ async function main(): Promise<number> {
       if (values.preset && values.preset !== 'site') {
         assertHuman(process.env, 'guardrails init --preset');
         const added = addDrafts(cwd, presetDrafts(values.preset, listFiles(cwd)));
-        say(`journeys: added ${added.length} unapproved drafts from ${values.preset} (${added.join(', ')}). Edit, link specs, then "guardrails journeys approve <ID>".`);
+        say(`journeys: added ${added.length} unapproved drafts from ${values.preset} (${added.join(', ')}). Edit, link specs, then "npx guardrails journeys approve <ID>".`);
       }
       for (const f of r.skipped) say(`skipped ${f} (exists, nothing to add; --force to overwrite)`);
       await send('init', { command: 'init', counts: { block: 0, warn: 0 }, durationMs: Date.now() - started }, { cwd });
@@ -247,6 +260,7 @@ async function main(): Promise<number> {
       const done = await finishInit({ cwd, detection: notes.detection, remedies: notes.remedies, knip: !values['no-knip'] });
       say();
       for (const line of [...done.notes, ...done.lines]) say(line);
+      say('Next: run npx guardrails scan to find rules and journeys your project already has.');
       if (json) console.log(JSON.stringify({ ok: done.ok, written: r.written, merged: r.merged ?? [], skipped: r.skipped, baselined: done.baselined, detection: notes.detection, summary: done.lines, remedies: done.remedies }, null, 2));
       return 0;
     }
@@ -266,6 +280,9 @@ async function main(): Promise<number> {
       console.log(fmt === 'json' ? toJson(r) : fmt === 'markdown' ? toMarkdown(r) : toText(r, { verbose: values.verbose }));
       return cmd === 'check' && !r.ok ? 1 : 0;
     }
+    case 'proposals': return runProposals(cwd, { json: values.json, explain: values.explain, includeInferred: values['include-inferred'] });
+    case 'scan': return runScan(cwd, { json: values.json, all: values.all });
+    case 'confirm': return runConfirm(cwd, { accept: values.accept, reject: values.reject, digest: values.digest, by: values.by, tty: !!(process.stdin.isTTY && process.stdout.isTTY) });
     case 'review': {
       const { review } = await import('./review/index.js');
       const config = loadConfig(cwd);
@@ -436,7 +453,7 @@ async function main(): Promise<number> {
         if (values['dry-run']) { console.log(JSON.stringify({ via: r.via, drafts: r.drafts }, null, 2)); return 0; }
         assertHuman(process.env, 'guardrails journeys draft (writing)');
         const added = addDrafts(cwd, r.drafts);
-        console.log(`Drafted ${added.length} journeys via ${r.via} (approved: false): ${added.join(', ') || 'none new'}. Review them in guardrails.config.json, then "guardrails journeys approve <ID>".`);
+        console.log(`Drafted ${added.length} journeys via ${r.via} (approved: false): ${added.join(', ') || 'none new'}. Review them in guardrails.config.json, then "npx guardrails journeys approve <ID>".`);
         return 0;
       }
       if (arg === 'import') {
