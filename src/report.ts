@@ -16,8 +16,22 @@ const group = (fs: Finding[]) => {
 const defuse = (text: string): string =>
   text.replace(/(^|[\r\n\u2028\u2029])([ \t]*)(::|##\[)/g, '$1$2\\$3');
 
-export function toText(r: Report, { verbose = false } = {}): string {
+/** The depth label, then what the gate left out and why. Empty when --depth and --changed were not used. */
+function depthLines(r: Report): string[] {
   const out: string[] = [];
+  if (r.depth) out.push(`• ${r.depth.label}${r.depth.base && r.depth.depth !== 'merge' ? ` (vs ${r.depth.base})` : ''}`);
+  if (r.depth?.mergeBase) out.push(`    base ${r.depth.base ?? '?'}, merge base ${r.depth.mergeBase.slice(0, 12)}`);
+  if (r.depth?.warn) out.push(`    warning: ${r.depth.warn}`);
+  if (r.depth?.note) out.push(`    gating off: ${r.depth.note}`);
+  if (r.skipped) {
+    out.push(`• Skipped (inputs unchanged): ${r.skipped.map((s) => s.group).join(', ') || 'none'} · Ran: ${(r.ran ?? []).join(', ') || 'none'}`);
+    for (const s of r.skipped) out.push(`    ${s.group}: ${s.reason}`);
+  }
+  return out;
+}
+
+export function toText(r: Report, { verbose = false } = {}): string {
+  const out: string[] = depthLines(r);
   const live = r.findings.filter((f) => !f.known);
   for (const [rule, fs] of group(live)) {
     const info = ruleInfo(rule);
@@ -36,13 +50,17 @@ export function toText(r: Report, { verbose = false } = {}): string {
     for (const j of r.journeys) out.push(`    ${STATUS[j.status]} ${j.id} ${j.priority}${j.status === 'draft' ? ' draft' : j.status === 'inferred' ? ' inferred' : ''}  specs: ${j.specs.map((s) => `${s.id}(${s.tests})`).join(' ') || '-'}  e2e: ${j.e2e.join(', ') || '-'}`);
   }
   for (const m of r.metrics) out.push(`• ${m.name}: ${m.value}${m.detail && !m.detail.includes('\n') ? ` (${m.detail})` : ''}`);
-  out.push(`${r.ok ? 'PASS' : 'FAIL'}: ${r.counts.block} blocking, ${r.counts.warn} warnings, ${r.counts.known} known${r.base ? ` (diff vs ${r.base})` : ''}`);
+  const narrowedNote = r.narrowed?.includes('lint') ? ', lint limited to changed files and selected tests' : '';
+  out.push(`${r.ok ? 'PASS' : 'FAIL'}${r.partial ? ` (partial: ${r.skipped?.length ?? 0} groups left out${narrowedNote}; not a full check)` : ''}: ${r.counts.block} blocking, ${r.counts.warn} warnings, ${r.counts.known} known${r.base ? ` (diff vs ${r.base})` : ''}`);
   return defuse(out.join('\n'));
 }
 
 export function toMarkdown(r: Report): string {
   const out: string[] = [];
-  out.push(`### Guardrails: ${r.ok ? '✅ pass' : '❌ fail'}`);
+  out.push(`### Guardrails: ${r.ok ? `✅ pass${r.partial ? ' (partial)' : ''}` : '❌ fail'}`);
+  if (r.depth) out.push(`_${r.depth.label}_`);
+  if (r.skipped) out.push(`Skipped (inputs unchanged): ${r.skipped.map((s) => `${s.group} (${s.reason})`).join('; ') || 'none'}. Ran: ${(r.ran ?? []).join(', ') || 'none'}.`);
+  if (r.narrowed?.includes('lint')) out.push('Lint covered only the changed files and the selected tests.');
   out.push(`${r.counts.block} blocking · ${r.counts.warn} warnings · ${r.counts.known} known (baselined)${r.base ? ` · diff vs \`${r.base}\`` : ''}`);
   const live = r.findings.filter((f) => !f.known);
   if (live.length) {

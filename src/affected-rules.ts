@@ -7,7 +7,7 @@ import { isE2eFile, isTestFile, matchesAny, SOURCE_EXT } from './util.js';
 /** Why `affected` chose everything, or why it chose a short list. Checked in this order; the first hit wins. */
 export type ReasonCode =
   | 'BASE_UNRESOLVED' | 'GLOBAL_FILE' | 'UNRESOLVED_IMPORT' | 'DELETED_SOURCE' | 'NO_OWNER'
-  | 'EMPTY_SELECTION' | 'ABOVE_THRESHOLD' | 'SELECTOR_ERROR' | 'DOCS_ONLY';
+  | 'EMPTY_SELECTION' | 'ABOVE_THRESHOLD' | 'SELECTOR_ERROR' | 'DOCS_ONLY' | 'RELEASE_DEPTH';
 
 export type FileClass = 'global' | 'test' | 'data' | 'doc' | 'source' | 'unknown';
 

@@ -141,7 +141,7 @@ Global options where applicable: `--cwd <dir>`, `--base <ref>`, `--labels <a,b>`
 | `guardrails init [--dry-run] [--no-check]` | One-command setup: detect the stack, write and wire everything, record the baseline, run the checks and print what is and is not protected, including any agent settings file it could not read |
 | `guardrails doctor` | Run every check and print the same plain summary and detection; writes nothing, exits `0` |
 | `guardrails init runbook [--force]` | Write `RUNBOOK.md`, stub standard scripts, update `TESTING.md` and suite baseline, and enable `runbook`, `ci`, `testSuite` |
-| `guardrails check [--base ref] [--fails-on-base] [--clock-shift] [--mutation] [--mutate globs] [--review] [--only groups] [--no-knip] [--specs IDs]` | Run checks (`--only`: `docs,runbook,ci,suite,setup,tests,lint,arch,gaming,flags,scope,journeys,failbase,clock,mutation,languages,review`; an unknown group exits `2` and names the known ones). Exit `1` on blocking findings |
+| `guardrails check [--base ref] [--depth dev\|merge\|release] [--changed] [--fails-on-base] [--clock-shift] [--mutation] [--mutate globs] [--review] [--only groups] [--no-knip] [--specs IDs]` | Run checks (`--only`: `docs,runbook,ci,suite,setup,tests,lint,arch,gaming,flags,scope,journeys,failbase,clock,mutation,languages,review`; an unknown group exits `2` and names the known ones). Exit `1` on blocking findings |
 | `guardrails report [--format text\|json\|markdown] [--report <file>]` | Run checks and print a report (exit `0`), or re-render a saved JSON `--report` without re-running |
 | `guardrails baseline [--force]` | Create or ratchet `.guardrails/baseline.json` (only shrinks unless `--force`) |
 | `guardrails specs [--format json]` | Print spec matrix: ID, tier, test count and behaviour |
@@ -158,12 +158,36 @@ Global options where applicable: `--cwd <dir>`, `--base <ref>`, `--labels <a,b>`
 | `guardrails journeys scaffold` | Create missing `playwright.cuj.config.ts` and `e2e/cuj/.gitkeep` |
 | `guardrails journeys generate-tests [--out e2e/cuj] [--check]` | Generate or verify (`--check`) standalone Playwright CUJ tests |
 | `guardrails journeys run --base-url <url> [--ids A,B] [--only-enforced]` | Execute generated journeys (exit `1` on enforced failure, `2` on usage/setup error, including `--ids` naming a journey with no run steps) |
-| `guardrails affected [--base ref] [--e2e] [--run "<cmd>"] [--json] [--explain] [--proof path] [--verify proof.json]` | List or run test files affected by the diff. Runs everything, with a reason code, when a global file changed or the change cannot be traced. `--json` prints a `guardrails.selection/1` record, `--explain` says why each test runs, `--proof` saves the record and `--verify` recomputes it (exit `1` on any difference) |
+| `guardrails affected [--base ref] [--depth dev\|merge\|release] [--e2e] [--run "<cmd>"] [--json] [--explain] [--proof path] [--verify proof.json]` | List or run test files affected by the diff. Runs everything, with a reason code, when a global file changed or the change cannot be traced. `--json` prints a `guardrails.selection/1` record, `--explain` says why each test runs, `--proof` saves the record and `--verify` recomputes it (exit `1` on any difference) |
 | `guardrails check-tests [--update-baseline] [--force] [--format text\|json\|markdown]` | Audit test suite health (SUITE-1..6); exit `1` on regressions above baseline |
 | `guardrails shard --shard i/n [--e2e] [--glob g] [--run "<cmd>"]` | Split files into size-balanced shards (`GUARDRAILS_SHARD` fallback) |
 | `guardrails smoke --url <url> [--sitemap] [paths]` | Read-only GET checks (`SMOKE_URL` overrides `--url`); exit `1` on status ≥ 400 |
 | `guardrails check-links <dir> [--require-contact]` | Verify internal HTML `href`/`src` targets in built output (exit `1` broken, `2` usage) |
 | `guardrails secrets-check --require A,B -- <list cmd>` | Verify required secret names appear in provider output without printing values |
+
+## Run only what changed
+
+Most of a pull request does not need most of the checks. `--depth` says how much to run:
+
+| Depth | What runs | Use it for |
+|---|---|---|
+| `dev` | Only what changed against `HEAD` (your working tree and new files). Output says `dev depth: partial check`. | The agent loop; never a gate |
+| `merge` | Only what changed since the merge base with `--base` (default `origin/<baseBranch>`). | The pull request gate; `--proof` saves why each test ran |
+| `release` | Everything. It ignores `--changed` and the test selection, and prints `release depth: everything runs`. A `--base` you give still feeds the rules that compare with the base, so release never checks less than merge. | Nightly, tags, before deploy |
+
+The depth comes from `--depth`, then `GUARDRAILS_DEPTH`, then the CI event: a pull request is `merge`; a schedule, a manual run, or a push to a tag or the default branch is `release`. With none of these, nothing changes from before.
+
+`guardrails check --changed` skips a group only when nothing it reads changed, and lists each skipped group with the reason (text, markdown and the JSON `skipped` field). It can skip `docs` (also run if a doc names a changed file), `runbook`, `ci`, `suite`, `setup`, `flags` (also run while a flag is open) and `journeys`, and `languages`. `lint` covers the changed files plus the selected tests, or every file when a lint config changed. It never skips `tests` (the whole spec matrix), `arch` (including ARCH-8, ARCH-9 and knip), `gaming`, `scope`, `failbase` or `mutation`.
+
+Safety rules, in plain words:
+
+- Any change to a global file (a lockfile, `package.json`, a tsconfig, a test or lint config, CI files, `guardrails.config.json`) turns skipping off, and everything runs.
+- No trusted base (missing branch, shallow clone) means everything runs, with a note saying why. A `--base` that does not exist is an error. On a pull request a base at or ahead of `HEAD` also runs everything, since it would hide committed changes.
+- A gated run prints `PASS (partial ...)` and sets `partial: true` in the JSON: it is not a full pass. In CI, `--depth dev` runs everything; use `merge` there.
+- A group is never skipped on a guess: when unsure it runs.
+- Loosening `ci.selection.maxFraction`, `ci.selection.minTests`, `ci.dataGlobs` or `ci.globalFiles` is config weakening (TEST-7) and needs the config-approved label.
+- `guardrails init` adds a `test:changed` script (`guardrails affected --run "<your runner>"`) when a runner is found and the script is missing.
+- Agents get the same through MCP: `guardrails_affected_tests` and `guardrails_check_changed`, both read-only.
 
 ## Journeys (CUJs)
 
@@ -173,7 +197,7 @@ Journeys sit above specs: a human-approved P0 journey needs one Playwright test 
 
 `init` configures `guardrails hook-guard` for Claude Code (`.claude/settings.json`), Gemini CLI (`.gemini/settings.json`, `.gemini/.env`), Antigravity (`.agents/hooks.json`) and Codex CLI (`.codex/hooks.json`, `.codex/config.toml` — trust the repo and `/hooks` in Codex). The Claude hook finds the package by walking up from `CLAUDE_PROJECT_DIR`; a missing package or any non-zero exit from `hook-guard` blocks the call (exit `2`) instead of failing open, and the Claude matcher covers Bash and PowerShell. Hooks block edits and shell writes to `lock.paths` (`guardrails.config.json`, `guardrails.md`, `.guardrails/**`, `.github/CODEOWNERS`, `.github/workflows/**`, hook configs, `.claude/settings.local.json`, `.claude/hooks/**`, `.gemini/.env`, `.mcp.json`, `.codex/**`, `.git/hooks/**`, `.git/config`, the installed guardrails package, and the gitleaks settings `.gitleaks.toml` and `.gitleaksignore`) and spec-tagged tests that exist on the base branch (a spec-tagged test is locked when it exists on `origin/<baseBranch>` or, with no remote ref, on `HEAD`; a test the agent created and has not yet committed, or that is absent from that ref, stays editable; if no ref can be read at all, tests stay locked; with no remote, committing a test locks it). The hook applies that lock floor even when your config sets its own `lock.paths`, and when `init` merges into a root or `docs/` CODEOWNERS it adds that path too. Only a lone `guardrails flag` command is exempt from the shell guard; any other command that names a locked file is refused unless it only reads (`cat`, `grep`, `git diff|log|show|status`, `Get-Content`, `prettier --check`, `guardrails check|doctor|specs|proposals`, `tsc --noEmit`, `eslint`). Wiping a folder that holds locked files, git commands that rewrite refs or remotes, and `init` (except `--dry-run`), `baseline --force`, `check-tests --update-baseline`, `ledger add|import` and `journeys approve|draft` are refused for agents. The guard also tests the command with quotes and backslashes removed, and refuses Guardrails run through `env -i`, `env -S` or a bare `env -`, and sub-command words built from `$` or backticks. The shell guard is advisory, because a script can build a path from pieces; CI (TEST-7, BASE-1, FLAG-1, CODEOWNERS) is the enforcement. Humans unlock test edits with `GUARDRAILS_ALLOW_TEST_EDITS=1` from their own shell; the hook ignores it when a project settings file names it. Details are in `RULES.md`. Copy `skill/SKILL.md` into `.claude/skills/guardrails/SKILL.md`, `.gemini/skills/guardrails/SKILL.md` or `.agents/skills/guardrails/SKILL.md`.
 
-`guardrails-mcp` (stdio, `cwd` or `GUARDRAILS_CWD`) exposes 12 tools: `guardrails_check`, `guardrails_report`, `guardrails_explain_rule`, `guardrails_list_specs`, `guardrails_validate_test`, `guardrails_flag`, `guardrails_mutants`, `guardrails_list_journeys` and `guardrails_journey_coverage`, `guardrails_scan_proposals`, `guardrails_explain_proposal` and `guardrails_scan_status` (read-only: no approve or confirm tool). `guardrails_check` with no `base` compares with `origin/<baseBranch>`, else `<baseBranch>`, unless HEAD is that branch, and its output opens with a `diff mode: ...` line. `guardrails_scan_proposals` returns at most 50 items, with `itemsOmitted` and `omittedNote`:
+`guardrails-mcp` (stdio, `cwd` or `GUARDRAILS_CWD`) exposes 14 tools: `guardrails_check`, `guardrails_check_changed`, `guardrails_affected_tests`, `guardrails_report`, `guardrails_explain_rule`, `guardrails_list_specs`, `guardrails_validate_test`, `guardrails_flag`, `guardrails_mutants`, `guardrails_list_journeys` and `guardrails_journey_coverage`, `guardrails_scan_proposals`, `guardrails_explain_proposal` and `guardrails_scan_status` (read-only: no approve or confirm tool; `guardrails_check_changed` and `guardrails_affected_tests` read the diff and change nothing). `guardrails_check` with no `base` compares with `origin/<baseBranch>`, else `<baseBranch>`, unless HEAD is that branch, and its output opens with a `diff mode: ...` line. `guardrails_scan_proposals` returns at most 50 items, with `itemsOmitted` and `omittedNote`:
 
 ```bash
 claude mcp add guardrails --scope project -- npx -y -p @ws42ca/guardrails guardrails-mcp
