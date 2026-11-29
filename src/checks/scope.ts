@@ -1,5 +1,6 @@
 import type { CheckContext, CheckOutput, Violation } from '../types.js';
-import { diffAgainst, isProductFile, isTestFile, matchesAny, violation } from '../util.js';
+import { diffAgainst, isProductFile, isTestFile, listFiles, matchesAny, violation } from '../util.js';
+import { shippedHelpers } from './shipped.js';
 
 /** SCOPE-1 (warn): PRs that sprawl beyond their task. */
 export function checkScope(ctx: CheckContext): CheckOutput {
@@ -9,8 +10,10 @@ export function checkScope(ctx: CheckContext): CheckOutput {
   const v: Violation[] = [];
   let lines = 0;
   const product: string[] = [];
+  // Helper and test-folder files that product code imports ship to users, so their lines count like product lines.
+  const shipped = shippedHelpers(cfg, listFiles(ctx.cwd), ctx.cwd);
   for (const [f, d] of Object.entries(diff)) {
-    if (!isProductFile(cfg, f)) continue;
+    if (!isProductFile(cfg, f) && !shipped.has(f)) continue;
     product.push(f);
     lines += d.added.length + d.removed.length;
   }
