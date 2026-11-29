@@ -64,6 +64,12 @@ pub struct TestCase {
 /// recurse, so a hostile file must not be able to overflow the stack.
 pub const MAX_DEPTH: usize = 256;
 
+/// Each test prints its whole suite chain, so output grows with tests x depth x title length: a
+/// 150 KB file could print hundreds of MB. Chains keep their innermost [`MAX_SUITES`] suites, and
+/// each suite title its first [`MAX_TITLE_CHARS`] characters; clamping sets `truncated`.
+pub const MAX_SUITES: usize = 16;
+pub const MAX_TITLE_CHARS: usize = 128;
+
 /// One file's tests, and whether some of the file could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileTests {
@@ -80,18 +86,38 @@ pub struct FileTests {
 pub fn file_tests(language: &str, content: &[u8]) -> Result<FileTests, EngineError> {
     let tree = parse(language, content)?;
     let root = tree.root_node();
-    let tests = match language {
+    let mut tests = match language {
         "rust" => rust::read(root, content),
         "python" => python::read(root, content),
         "go" => go::read(root, content),
         "javascript" | "typescript" | "tsx" => script::read(root, content),
         other => return Err(EngineError::UnsupportedLanguage(other.to_owned())),
     };
+    let clamped = clamp_suites(&mut tests);
     Ok(FileTests {
         tests,
         syntax_error: root.has_error(),
-        truncated: deeper_than(root, MAX_DEPTH),
+        truncated: clamped || deeper_than(root, MAX_DEPTH),
     })
+}
+
+/// Caps every suite chain in place, keeping the innermost suites since those tell tests apart.
+/// Returns whether anything was cut.
+fn clamp_suites(tests: &mut [TestCase]) -> bool {
+    let mut clamped = false;
+    for case in tests {
+        if case.suites.len() > MAX_SUITES {
+            case.suites.drain(..case.suites.len() - MAX_SUITES);
+            clamped = true;
+        }
+        for suite in &mut case.suites {
+            if let Some((end, _)) = suite.char_indices().nth(MAX_TITLE_CHARS) {
+                suite.truncate(end);
+                clamped = true;
+            }
+        }
+    }
+    clamped
 }
 
 /// Whether any node sits more than `limit` levels below `root`, found without recursion.
@@ -281,5 +307,36 @@ mod tests {
             test_cases("cobol", b""),
             Err(EngineError::UnsupportedLanguage("cobol".into()))
         );
+    }
+
+    #[test]
+    fn deep_suites_with_long_titles_are_capped_and_flagged() {
+        let depth = 40;
+        let title = "x".repeat(1_000);
+        let open: String = (0..depth)
+            .map(|_| format!("describe('{title}', () => {{\n"))
+            .collect();
+        let source = format!(
+            "{open}it('CORE-01 works', () => {{}});\n{}",
+            "});\n".repeat(depth)
+        );
+        let file = file_tests("typescript", source.as_bytes()).expect("parsed");
+        let case = &file.tests[0];
+        assert!(file.truncated);
+        assert_eq!(case.suites.len(), MAX_SUITES);
+        assert!(
+            case.suites
+                .iter()
+                .all(|s| s.chars().count() <= MAX_TITLE_CHARS)
+        );
+        let printed = serde_json::to_string(&file).expect("serialised");
+        assert!(printed.len() < 8_000, "printed {} bytes", printed.len());
+        let shallow = file_tests(
+            "typescript",
+            b"describe('a', () => { it('b', () => {}); });\n",
+        )
+        .expect("parsed");
+        assert!(!shallow.truncated);
+        assert_eq!(shallow.tests[0].suites, ["a"]);
     }
 }
