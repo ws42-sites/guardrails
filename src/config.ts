@@ -321,8 +321,15 @@ const configSchema = z
         workflows: globs.default(['.github/workflows/*.yml', '.github/workflows/*.yaml']),
         /** Limit which test files `affected` can select (e.g. the root node:test suite); empty = all test files. */
         tests: globs.default([]),
-        /** Changes to these select every test (guardrails affected). */
+        /** Changes to these select every test (guardrails affected). Added to a built-in core list: a config can add files, never remove them. */
         globalFiles: globs.default(['package.json', 'package-lock.json', '**/tsconfig*.json', 'vitest.config.*', 'vitest.setup.*', 'playwright.config.*', '.nvmrc']),
+        /** Data files (fixtures, snapshots, templates, test data). A changed one selects the tests that name it plus the tests in its package folder. */
+        dataGlobs: globs.default(['**/fixtures/**', '**/__fixtures__/**', '**/__snapshots__/**', '**/*.snap', '**/templates/**', '**/{test,tests,__tests__}/**/*.{json,yaml,yml,sql,csv}']),
+        /** Fail-safe for `affected`: a selection above maxFraction of the suite runs everything, once the suite has at least minTests tests. */
+        selection: z
+          .object({ maxFraction: z.number().min(0).max(1).default(0.6), minTests: z.number().int().nonnegative().default(20) })
+          .strict()
+          .default({}),
         /** Safety nets that genuinely do not apply, with the reason. */
         na: z.object({ nightly: z.string().min(10).optional(), preDeploy: z.string().min(10).optional() }).strict().default({}),
       })

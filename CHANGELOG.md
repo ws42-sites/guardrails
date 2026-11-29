@@ -33,6 +33,7 @@ Version: 0.7.0 · Date: 2026-11-21
 - The reviewer diff re-reads files a `.gitattributes` `-diff` entry would hide.
 
 ### Added
+- `guardrails affected` no longer runs everything on every repo: package `exports` subpaths resolve, and a node: builtin or declared package is never a reason to run all. It now names why it chose all (`GLOBAL_FILE`, `UNRESOLVED_IMPORT`, `NO_OWNER` and others), handles data files (`ci.dataGlobs`), matches test text by path, name and stem (4+ characters, labelled as a mention), and falls back to all above `ci.selection.maxFraction` of a suite of `ci.selection.minTests` or more. `--json` prints a `guardrails.selection/1` proof, `--explain` says why each test runs, `--proof <path>` saves it and `--verify <proof.json>` recomputes it.
 - ARCH-9 Unused assets: images, fonts, media and PDFs under `public/`, `static/` and `assets/` that no code, markup or config references are flagged (warn). Built paths such as `/avatars/avatar-${n}.png` keep their folder alive, favicons and `.well-known` are kept, and `assets.keep` and `assets.enabled` tune it. In diff mode the message says when the PR removed the last reference.
 - `review.envAllowlist` lists extra environment variable names (such as an API key) that the command reviewer may see; the rest stays scrubbed. Only the base branch's list counts, and only once the base has `review.enabled` on, so a PR cannot add a name or empty the list.
 - `guardrails doctor` and the `init` summary say "Mutation testing is NOT enforced" when the mutation tiers list no files or Stryker is not installed.
