@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { init, type InitNotes } from '../src/init.js';
-import { finishInit } from '../src/summary.js';
+import { finishInstalled } from './helpers/installed.js';
 import { fresh } from './helpers/fresh-repo.js';
 
 beforeEach(() => {
@@ -27,7 +27,7 @@ it('REPORT-01 the first-run summary says what is protected, what is not and that
   const dir = fresh({ ...vitestRepo(), 'tools/build.py': 'print("hi")\n' });
   const notes: InitNotes = { remedies: [] };
   init({ cwd: dir, owner: '@o', notes });
-  const done = await finishInit({ cwd: dir, knip: false, detection: notes.detection });
+  const done = await finishInstalled({ cwd: dir, knip: false, detection: notes.detection });
   expect(done.lines).toEqual([
     'What is protected',
     '- 1 test found.',
@@ -59,7 +59,7 @@ it('INIT-03 a repo with no owner and no remote keeps @OWNER and the summary says
   const dir = fresh(vitestRepo());
   const notes: InitNotes = { remedies: [] };
   init({ cwd: dir, notes });
-  const done = await finishInit({ cwd: dir, knip: false, detection: notes.detection });
+  const done = await finishInstalled({ cwd: dir, knip: false, detection: notes.detection });
   expect({ owners: read(dir, '.github/CODEOWNERS').includes('@OWNER'), ok: done.ok, last: done.lines.at(-1) }).toEqual({
     owners: true,
     ok: false,
@@ -93,7 +93,7 @@ it.each(WIRING)('INIT-03 assertion setup %s', (_name, files, edited, contains, r
   const dir = fresh(files);
   const notes: InitNotes = { remedies: [] };
   const res = init({ cwd: dir, owner: '@o', notes });
-  const configs = ['vitest.config.ts', 'jest.config.js', 'package.json'].filter((f) => res.merged?.includes(f));
+  const configs = ['vitest.config.ts', 'jest.config.js', 'package.json'].filter((f) => res.merged?.includes(f) && (f !== 'package.json' || edited === 'package.json')); // the devDependency line also touches package.json
   expect({ configs, remedies: notes.remedies, changed: contains.map((text) => (edited ? read(dir, edited).includes(text) : false)) }).toEqual({
     configs: edited ? [edited] : [],
     remedies,

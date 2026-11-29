@@ -1,8 +1,9 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadConfig } from './config.js';
+import { LOCK_FLOOR_PATHS, loadConfig, parseConfig } from './config.js';
 import { detect, type Detection } from './detect.js';
+import { ensureDevDependency, renderWorkflow } from './init-install.js';
 import { planAssertionSetup } from './init-wire.js';
 import { UNREAD_EXT } from './languages.js';
 import { auditSuite, readSuiteBaseline, toBaseline, writeSuiteBaseline } from './test-suite.js';
@@ -29,6 +30,12 @@ export function mergeCodexToml(existing: string, template: string): string | nul
   });
   return add.length ? `${existing.replace(/\s*$/, '')}\n\n${add.join('\n\n')}\n` : null;
 }
+/** The bare-name MCP entry an earlier init wrote to .codex/config.toml, rewritten to the scoped form. Only the exact legacy args line inside the guardrails table changes, so a hand-written entry stays as it is. */
+export function upgradeLegacyCodexMcp(existing: string): string {
+  const legacyArgs = /^(args\s*=\s*)\[\s*"--no-install"\s*,\s*"guardrails-mcp"\s*\]/m;
+  return existing.replace(/^\[mcp_servers\.guardrails\][^\n]*\n(?:(?!\[)[^\n]*(?:\n|$))*/m, (table) =>
+    /^command\s*=\s*"npx"\s*$/m.test(table) ? table.replace(legacyArgs, '$1["--no-install", "-p", "@ws42ca/guardrails", "guardrails-mcp"]') : table);
+}
 /** Deep-merge template JSON into existing settings: objects merge, arrays append entries not already present. */
 export function mergeSettings(existing: Json, add: Json): Json {
   const out: Json = { ...existing };
@@ -39,6 +46,40 @@ export function mergeSettings(existing: Json, add: Json): Json {
     else if (cur === undefined) out[k] = v;
   }
   return out;
+}
+
+/** Hook and MCP entries that earlier versions wrote as `npx --no-install guardrails ...`. A bare name can resolve to an unrelated package, so a re-run swaps them for the scoped form instead of leaving both. */
+export function dropLegacyGuardrails(value: unknown): unknown {
+  const legacyHook = (x: unknown) => !!x && typeof x === 'object' && /^(npx --no-install guardrails|node "\$CLAUDE_PROJECT_DIR\/node_modules\/@ws42ca\/guardrails\/dist\/cli\.js") hook-guard( |$)/.test(String((x as Json).command ?? ''));
+  const legacyMcp = (x: unknown) => {
+    const m = x as Json | undefined;
+    return !!m && m.command === 'npx' && Array.isArray(m.args) && m.args.join(' ') === '--no-install guardrails-mcp';
+  };
+  if (Array.isArray(value)) {
+    return value.flatMap((x) => {
+      if (legacyHook(x)) return [];
+      const next = dropLegacyGuardrails(x);
+      const hooks = (x as Json | null)?.hooks;
+      return Array.isArray(hooks) && hooks.length && Array.isArray((next as Json).hooks) && !((next as Json).hooks as unknown[]).length ? [] : [next];
+    });
+  }
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value as Json).filter(([k, v]) => !(k === 'guardrails' && legacyMcp(v))).map(([k, v]) => [k, dropLegacyGuardrails(v)]));
+}
+
+/** Where GitHub reads CODEOWNERS (it uses the first of these that exists), so init merges into that file instead of shadowing it with a new one. */
+function codeownersFile(cwd: string): string {
+  return ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS'].find((f) => existsSync(join(cwd, f))) ?? '.github/CODEOWNERS';
+}
+
+/** Lock-floor files that switch the guard off or add servers. init writes .mcp.json and .codex/ itself; a personal settings.local.json only counts when it is already in the repo. */
+const FLOOR_OWNED = ['/.claude/settings.local.json', '/.mcp.json', '/.codex/'];
+
+/** The generated CODEOWNERS plus a human owner for each lock-floor path present, so an agent cannot get a change to them past review. */
+function withFloorOwners(body: string, cwd: string, owner: string): string {
+  const present = FLOOR_OWNED.filter((p) => p !== '/.claude/settings.local.json' || existsSync(join(cwd, p.slice(1))));
+  const lines = present.map((p) => `${p.padEnd(31)}${owner}`);
+  return `${body.replace(/\s*$/, '')}\n${lines.join('\n')}\n`;
 }
 
 /** Filled in by init() for callers that explain the result: what was detected and which test-config edits could not be made safely. */
@@ -119,6 +160,12 @@ export function guessConfig(cwd: string, template: Record<string, unknown>, base
   cfg.tiers = { T1, T2: roots.map((r) => `${r}/lib`).filter(has).map((r) => `${r}/**`), T3: roots.map((r) => `${r}/**`) };
   cfg.architecture = { ...cfg.architecture, entries: entries.length ? entries : hasJs ? cfg.architecture.entries : [] };
   cfg.tests = { globs: detection.testGlobs, ...(detection.testCommand ? { command: detection.testCommand } : {}) };
+  // GitHub reads only one CODEOWNERS file. If init merged into a root or docs one, the lock must cover it, or an agent could drop the human owner.
+  const owners = codeownersFile(cwd);
+  if (owners !== '.github/CODEOWNERS') {
+    const lock = parseConfig({ version: 1 }).lock;
+    cfg.lock = { ...cfg.lock, paths: [...new Set([...lock.paths, ...LOCK_FLOOR_PATHS, owners])] };
+  }
   if (present.size) cfg.coverage = { acknowledged: [...present] };
   return cfg;
 }
@@ -141,13 +188,18 @@ export function init(opts: InitOptions): InitResult {
   const merged: string[] = [];
   const site = opts.preset === 'site';
   const files = site ? ['guardrails.config.json', '.github/workflows/guardrails.yml'] : FILES;
-  for (const f of files) {
+  for (const tpl of files) {
+    const f = !site && tpl === '.github/CODEOWNERS' ? codeownersFile(opts.cwd) : tpl;
     const dest = join(opts.cwd, f);
-    const source = site ? `site/${f === '.github/workflows/guardrails.yml' ? 'workflow.yml' : f}` : f;
+    const source = site ? `site/${tpl === '.github/workflows/guardrails.yml' ? 'workflow.yml' : tpl}` : tpl;
     let body = readFileSync(join(TEMPLATE, source), 'utf8').replaceAll('{{OWNER}}', owner).replaceAll('{{BASE}}', base);
+    if (!site && tpl === '.github/workflows/guardrails.yml') body = renderWorkflow(body, opts.cwd);
+    if (!site && tpl === '.github/CODEOWNERS') body = withFloorOwners(body, opts.cwd, owner);
     if (existsSync(dest) && !opts.force) {
       if (f === '.codex/config.toml') {
-        const next = mergeCodexToml(readFileSync(dest, 'utf8'), body);
+        const current = readFileSync(dest, 'utf8');
+        const upgraded = upgradeLegacyCodexMcp(current);
+        const next = mergeCodexToml(upgraded, body) ?? (upgraded === current ? null : upgraded);
         if (next === null) { skipped.push(f); continue; }
         body = next;
       } else if (['AGENTS.md', 'CLAUDE.md', 'GEMINI.md'].includes(f)) {
@@ -166,7 +218,7 @@ export function init(opts: InitOptions): InitResult {
         continue;
       } else try {
         const current = JSON.parse(readFileSync(dest, 'utf8'));
-        const next = `${JSON.stringify(mergeSettings(current, JSON.parse(body)), null, 2)}\n`;
+        const next = `${JSON.stringify(mergeSettings(dropLegacyGuardrails(current) as Json, JSON.parse(body)), null, 2)}\n`;
         if (next === `${JSON.stringify(current, null, 2)}\n`) { skipped.push(f); continue; }
         body = next;
       } catch {
@@ -197,6 +249,12 @@ export function init(opts: InitOptions): InitResult {
       if (op.existed) merged.push(op.file);
     }
     if (opts.notes) Object.assign(opts.notes, { detection, remedies: wiring.remedies });
+  }
+  // After the test-setup wiring, which may also edit package.json, so this reads the file as it now stands.
+  if (!site && ensureDevDependency(opts.cwd, dry)) {
+    // Hooks, MCP and CI all call the installed package; without this line nothing they run exists.
+    if (!written.includes('package.json')) written.push('package.json');
+    if (!merged.includes('package.json')) merged.push('package.json');
   }
   const ignore = ensureGitignore(opts.cwd, dry);
   if (ignore === 'skipped') skipped.push('.gitignore');

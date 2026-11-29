@@ -1,5 +1,5 @@
 {
   "mcpServers": {
-    "guardrails": { "command": "npx", "args": ["--no-install", "guardrails-mcp"] }
+    "guardrails": { "command": "npx", "args": ["--no-install", "-p", "@ws42ca/guardrails", "guardrails-mcp"] }
   }
 }
