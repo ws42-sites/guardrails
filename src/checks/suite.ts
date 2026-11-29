@@ -15,7 +15,16 @@ export function checkSuite(ctx: CheckContext, files = listFiles(ctx.cwd)): Check
     const raw = showAt(ctx.cwd, mergeBase(ctx.cwd, ctx.base), ts.baselineFile);
     if (raw && !hasLabel(ctx.labels, ctx.config.labels.rebaseline, LEGACY_LABELS.baseline)) {
       const before = JSON.parse(raw) as SuiteBaseline;
-      const grew = Object.entries(baseline.byKind).filter(([k, n]) => n > (before.byKind[k] ?? 0)).map(([k, n]) => `${k} ${before.byKind[k] ?? 0} -> ${n}`);
+      // Entry by entry: byKind totals hide per-file growth and offsetting swaps, and the stored totals can be hand-edited.
+      const up = (a: Record<string, number> | undefined, b: Record<string, number> | undefined, label: string) =>
+        Object.entries(a ?? {}).filter(([k, n]) => n > (b?.[k] ?? 0)).map(([k, n]) => `${label} ${k} ${b?.[k] ?? 0} -> ${n}`);
+      const kinds = up(baseline.byKind, before.byKind, 'kind').map((x) => x.replace('kind ', ''));
+      // Kind totals first (the familiar message); per-entry growth catches what totals hide.
+      const grew = kinds.length ? kinds : [
+        ...up(baseline.counts, before.counts, 'count'),
+        ...up(baseline.oversize, before.oversize, 'oversize'),
+        ...(baseline.maxLines > before.maxLines ? [`maxLines ${before.maxLines} -> ${baseline.maxLines}`] : []),
+      ];
       if (grew.length) v.push(violation('SUITE-6', ts.baselineFile, `test-suite baseline grew (${grew.join(', ')}). Fix the new findings instead, or have a code owner add the "${ctx.config.labels.rebaseline}" label, which approves letting the test-suite baseline grow.`, `grew:${grew.join(',')}`));
     }
   }

@@ -1,6 +1,6 @@
 import { configFromSources } from '../config-md.js';
 import type { CheckContext, CheckOutput, Metric, Tier, Violation } from '../types.js';
-import { inventory, MATCHER_STRENGTH, matcherName, type TestCase } from '../inventory.js';
+import { inventory, matcherRank, type TestCase } from '../inventory.js';
 import {
   diffAgainst, filesAt, isHelperFile, isProductFile, isTestFile, lineCount, listFiles, matchesAny,
   mergeBase, readText, showAt, tierOf, violation,
@@ -8,6 +8,11 @@ import {
 import { ruleInfo } from '../rules.js';
 import { TAG_HINT, readBridged, readBridgedAt, type Bridged } from '../ropeline.js';
 import { LEGACY_LABELS, hasLabel } from '../labels.js';
+import { testRunnerChanges } from './runner-config.js';
+import { scriptChainChanges } from './runner-scripts.js';
+
+const dedupeChanges = (cs: { file: string; what: string }[]): { file: string; what: string }[] =>
+  cs.filter((c, i) => cs.findIndex((o) => o.file === c.file && o.what === c.what) === i);
 
 export interface SpecRow {
   id: string;
@@ -49,7 +54,8 @@ export function specMatrix(ctx: CheckContext, index = indexTests(ctx)): SpecRow[
     tier: s.tier,
     behaviour: s.behaviour,
     tests: Object.entries(index.byFile).flatMap(([file, ts]) =>
-      ts.filter((t) => t.specId === id).map((t) => ({ file, title: t.title, line: t.line }))),
+      // A disabled test proves nothing, so it does not credit its spec.
+      ts.filter((t) => t.specId === id && !t.skipped).map((t) => ({ file, title: t.title, line: t.line }))),
   }));
 }
 
@@ -63,6 +69,7 @@ export function weakness(t: TestCase): string | null {
   return null;
 }
 
+const strength = (ms: string[]): number => ms.reduce((s, m) => s + matcherRank(m), 0);
 const TIER_RANK: Record<Tier, number> = { T1: 3, T2: 2, T3: 1 };
 const codeLines = (lines: string[]): number =>
   lines.filter((l) => l.trim() && !/^\s*(\/\/|\/\*|\*)/.test(l)).length;
@@ -106,7 +113,13 @@ export function checkTests(ctx: CheckContext, files = listFiles(ctx.cwd)): Check
     const parents = new Set(tests.filter((t) => tests.some((c) => c.title.startsWith(`${t.title}/`) || c.title.startsWith(`${t.title}::`))));
     for (const t of tests) {
       // Other languages' matcher names mean nothing to the JS heuristics; only "no assertion at all" carries over.
-      const weak = lang ? (t.expects === 0 && !parents.has(t) ? 'no assertions found. Assert the observable result.' : null) : weakness(t);
+      const weak = lang
+        ? (t.expects === 0 && !parents.has(t) ? 'no assertions found. Assert the observable result.'
+          : t.matchers.length && t.matchers.every((m) => m === 'assert@const') ? 'only asserts constants (assert True). Assert the observable result.' : null)
+        : weakness(t);
+      // TEST-5 for the bridged languages: ropeline sees what the JS lint rules cannot.
+      if (lang && (t.skipped || t.focused))
+        v.push(violation('TEST-5', file, `"${t.title}" is ${t.focused ? 'focused' : 'skipped or compiled out'}, so it does not run. Remove the ignore/skip/cfg, or delete the test.`, `${t.focused ? 'focus' : 'skip'}:${t.title}`, t.line));
       if (weak) v.push(violation('TEST-5W', file, `"${t.title}": ${weak}`, `weak:${t.title}`, t.line));
     }
     // Rust keeps unit tests inside product files, so the test-file cap applies only under tests/.
@@ -184,10 +197,22 @@ function diffChecks(ctx: CheckContext, index: TestIndex, v: Violation[], metrics
     for (const [f, ts] of Object.entries(bridgedBase.byFile)) if (!unreadNow.has(f)) baseTests[f] = ts;
   }
   const bridgedFiles = new Set(Object.keys(bridgedBase && !('error' in bridgedBase) ? bridgedBase.language : {}));
-  const headTitles = new Set(Object.values(index.byFile).flat().map((t) => t.title));
+  const headByTitle = new Map<string, { file: string; test: TestCase }[]>();
+  for (const [file, ts] of Object.entries(index.byFile)) for (const test of ts) headByTitle.set(test.title, [...(headByTitle.get(test.title) ?? []), { file, test }]);
   // Python, Rust and Go names are often generic (test_init), so a bridged test counts as moved only
   // if a test with the same title and the same source exists elsewhere.
   const headKeys = new Set(Object.values(index.byFile).flat().map((t) => `${t.title}\0${t.hash}`));
+  // Why head's version of a base test is weaker (fewer assertions, looser matchers), or null.
+  const weaker = (file: string, bt: TestCase, ht: TestCase): string | null => {
+    if (ht.skipped && !bt.skipped) return 'is now skipped or compiled out. Restore it.';
+    if (ht.cases !== undefined && bt.cases !== undefined && ht.cases < bt.cases) return `lost ${bt.cases - ht.cases} of ${bt.cases} data row(s). Restore them.`;
+    // Dropping the literal (slice, filter, a variable, a tagged template) hides how many rows run, so the
+    // loss cannot be ruled out. The code owner can approve it with the existing label.
+    if (bt.cases !== undefined && ht.cases === undefined && ht.each) return `data table is no longer a literal (was ${bt.cases} row(s)), so lost coverage cannot be ruled out. Keep the rows inline.`;
+    if (ht.expects < bt.expects) return `lost ${bt.expects - ht.expects} ${index.bridged?.[file] ? 'assertion(s)' : 'expect() call(s)'}. Restore them.`;
+    if (strength(ht.matchers) < strength(bt.matchers)) return `loosened a matcher (${bt.matchers.join(', ')} -> ${ht.matchers.join(', ')}). Keep the stricter matcher.`;
+    return null;
+  };
   const deleted: string[] = [];
   let baseCount = 0;
   for (const [file, tests] of Object.entries(baseTests)) {
@@ -199,20 +224,29 @@ function diffChecks(ctx: CheckContext, index: TestIndex, v: Violation[], metrics
       nth.set(bt.title, n + 1);
       const ht = head.filter((x) => x.title === bt.title)[n];
       if (!ht) {
-        const moved = bridgedFiles.has(file) ? headKeys.has(`${bt.title}\0${bt.hash}`) : headTitles.has(bt.title);
-        if (!moved) deleted.push(`${file}: ${bt.title}`);
+        if (bridgedFiles.has(file)) {
+          if (!headKeys.has(`${bt.title}\0${bt.hash}`)) deleted.push(`${file}: ${bt.title}`);
+          continue;
+        }
+        // Moving a test to another file must not shed assertions or loosen matchers on the way.
+        const elsewhere = headByTitle.get(bt.title) ?? [];
+        if (!elsewhere.length) deleted.push(`${file}: ${bt.title}`);
+        else if (!elsewhere.some((e) => !weaker(e.file, bt, e.test))) {
+          const best = elsewhere.reduce((a, b) => (b.test.expects > a.test.expects ? b : a));
+          v.push(violation('TEST-7', best.file, `"${bt.title}" moved from ${file} and ${weaker(best.file, bt, best.test)}`, `moved:${bt.title}`, best.test.line));
+        }
         continue;
       }
-      if (ht.expects < bt.expects) {
-        const what = index.bridged?.[file] ? 'assertion(s)' : 'expect() call(s)';
-        v.push(violation('TEST-7', file, `"${bt.title}" lost ${bt.expects - ht.expects} ${what}. Restore them.`, `expects:${bt.title}`, ht.line));
-        continue;
-      }
-      const strength = (ms: string[]) => ms.reduce((s, m) => s + (MATCHER_STRENGTH[matcherName(m)] ?? 2), 0);
-      if (strength(ht.matchers) < strength(bt.matchers))
-        v.push(violation('TEST-7', file, `"${bt.title}" loosened a matcher (${bt.matchers.join(', ')} -> ${ht.matchers.join(', ')}). Keep the stricter matcher.`, `matcher:${bt.title}`, ht.line));
+      const why = weaker(file, bt, ht);
+      if (why) v.push(violation('TEST-7', file, `"${bt.title}" ${why}`, why.startsWith('lost') ? `expects:${bt.title}` : `matcher:${bt.title}`, ht.line));
     }
   }
+  // A file ropeline read on base but cannot read now (padded past its size cap, moved under a dot-folder)
+  // would otherwise drop out of every comparison, so it counts as emptied.
+  if (bridgedBase && !('error' in bridgedBase) && !reduceOk)
+    for (const f of index.bridgeUnread ?? [])
+      if (bridgedBase.byFile[f]?.length)
+        v.push(violation('TEST-7', f, `its ${bridgedBase.byFile[f].length} base test(s) can no longer be read (over 1 MB, or in a dot-folder), so weakening cannot be compared. Shrink the file, or have a code owner add the "${cfg.tests.testsRemovedLabel}" label.`, `unread:${f}`));
   const headCount = Object.values(index.byFile).reduce((n, t) => n + t.length, 0);
   metrics.push({ name: 'tests.vsBase', value: headCount - baseCount, detail: `${baseCount} on base, ${headCount} now` });
   if (headCount < baseCount)
@@ -232,7 +266,7 @@ const MODE_RANK: Record<string, number> = { off: 0, warn: 1, block: 2 };
 /** Keys where a bigger number is looser. Everything else numeric: smaller is looser. */
 const LOOSER_WHEN_BIGGER = /(^|\.)(budget\.T\d|maxFileLines|maxTestsPerId|maxLines\.[^.]+|timeoutMinutes|maxPercent|minLines|minTokens|maxProductLines|propertyTimeLimitMs|cacheHours|runbook\.maxLines|testSuite\.maxLines)$/;
 const LOOSER_WHEN_LIST_GROWS = /(^|\.)(deps\.allow|docs\.allow|docs\.ignore|runbook\.allowDocs|allowIn|except|fixtures\.devOnly|excludedMutations|mutation\.exclude|cliEntries|testEnvAllow|holdout\.specs|testSuite\.exclude|coverage\.acknowledged)$/;
-const LOOSER_WHEN_LIST_SHRINKS = /(^|\.)(tiers\.T1|tiers\.T2|forbidden|restrictedStrings|singletons|sourceRoots|tests\.globs|docs\.extensions|docs\.disguise|docs\.pointerFiles|lock\.paths)$/;
+const LOOSER_WHEN_LIST_SHRINKS = /(^|\.)(tiers\.T1|tiers\.T2|mutation\.tiers|forbidden|restrictedStrings|singletons|sourceRoots|tests\.globs|docs\.extensions|docs\.disguise|docs\.pointerFiles|lock\.paths)$/;
 
 export function compareConfigs(before: Json, after: Json, path = ''): string[] {
   const out: string[] = [];
@@ -303,6 +337,10 @@ function configWeakening(ctx: CheckContext, mb: string, v: Violation[]): void {
           if (!approved) v.push(violation('TEST-7', file, `config loosened: ${c}. Lowering a threshold counts as weakening; a code owner must add the "${ctx.config.labels.configApproved}" label, which approves loosening ${file}.`, `cfg:${c}`));
     } catch {}
   }
+  // Only once a config exists on base: the adoption PR wires up the runner for the first time.
+  if (before.some((s) => s !== null) && !ctx.labels.includes(ctx.config.labels.configApproved))
+    for (const c of dedupeChanges([...testRunnerChanges(ctx, mb), ...scriptChainChanges(ctx, mb)]))
+      v.push(violation('TEST-7', c.file, `test runner loosened: ${c.what}. Changing what the test job runs can make it pass while running nothing; a code owner must add the "${ctx.config.labels.configApproved}" label, which approves it.`, `runner:${c.file}:${c.what}`));
   for (const f of listFiles(ctx.cwd).filter((x) => THRESHOLD_FILES.test(x))) {
     const old = showAt(ctx.cwd, mb, f);
     if (!old) continue;
