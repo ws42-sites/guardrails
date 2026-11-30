@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseConfig, loadConfig as loadProjectConfig, CONFIG_FILE, CONFIG_MD, LOCK_FLOOR_PATHS, type GuardrailsConfig } from './config.js';
-import { CLI_HUMAN_ONLY, GIT_REF_WRITE, JOURNEY_HUMAN_ONLY, TREE_WIPE, WRITE_VERBS, cdTarget, hiddenWrite, flatten, isPlainFlag, isReadOnly, obscuredEntry, redirects, splitSegments, stripPlainQuotes, tokenize, withoutProse } from './hook-shell.js';
+import { CLI_HUMAN_ONLY, GIT_REF_WRITE, JOURNEY_HUMAN_ONLY, TREE_WIPE, WRITE_VERBS, cdTarget, dropsAgentMarker, hiddenWrite, flatten, isPlainFlag, isReadOnly, obscuredEntry, redirects, splitSegments, stripPlainQuotes, tokenize, withoutProse } from './hook-shell.js';
 import { isTestFile, matchesAny } from './util.js';
 
 export type Agent = 'claude' | 'gemini' | 'antigravity' | 'codex';
@@ -291,8 +291,6 @@ function projectSetsUnlock(cwd: string): boolean {
 
 // `confirm` as an argument to any Guardrails entry point: option-first, npx with a version, or the built file run through node.
 const CONFIRM_FORM = /\bguardrails\b[^;&|\n]*\bconfirm\b|\b(?:dist\/)?cli(?:\.[cm]?js)?\b[^;&|\n]*\bconfirm\b/;
-// Ways to run a command without the agent marker: unset, an empty value (bare or quoted), or env -u / --unset.
-const AGENT_UNSET = String.raw`unset\s+GUARDRAILS_AGENT|GUARDRAILS_AGENT=\s*(?:\s|$|""|'')|\benv\b[^;&|\n]*(?:-u\s*|--unset[= ])GUARDRAILS_AGENT`;
 
 /** Decide whether an agent tool call may run. Never throws: a broken guard must not wedge the agent. */
 export function guard(payload: Payload, env: NodeJS.ProcessEnv = process.env): GuardResult {
@@ -323,10 +321,10 @@ export function guard(payload: Payload, env: NodeJS.ProcessEnv = process.env): G
     return { allow: false, reason: `guardrails: agents may not run "guardrails confirm". Only a person can accept proposals. Show them with npx guardrails proposals (or guardrails_scan_proposals) and give the user the exact confirm command to run themselves.` };
   // This wording is part of the hook's contract (agents and the CUJ-HOOK journey read it), so the newer
   // env -i / built-up sub-command denials get their own message below instead of extending this one.
-  if (command && (JOURNEY_HUMAN_ONLY.test(command) || JOURNEY_HUMAN_ONLY.test(flat) || /\binit\b.*--preset/.test(command) || new RegExp(`${UNLOCK_ENV}|${AGENT_UNSET}`).test(command)))
+  if (command && (JOURNEY_HUMAN_ONLY.test(command) || JOURNEY_HUMAN_ONLY.test(flat) || /\binit\b.*--preset/.test(command) || flat.includes(UNLOCK_ENV) || command.includes(UNLOCK_ENV) || dropsAgentMarker(command)))
     return { allow: false, reason: `guardrails: agents may not add, approve or unlock journeys, tests or guardrails. ${tip}` };
   if (command && obscuredEntry(command))
-    return { allow: false, reason: `guardrails: agents may not run guardrails through env -i, env -S or a built-up sub-command. ${tip}` };
+    return { allow: false, reason: `guardrails: agents may not run guardrails through env -i, env -S, exec -c, sudo or a built-up sub-command. ${tip}` };
   // The spec-test lock compares against the base ref; rewriting that ref would unlock every spec-tagged test.
   if (command && splitSegments(command).some((seg) => GIT_REF_WRITE.test(stripPlainQuotes(seg))))
     return { allow: false, reason: `guardrails: agents may not rewrite git refs or remotes (update-ref, symbolic-ref, fetch into a ref, remote changes, branch -f): the spec-test lock reads them. ${tip}` };
