@@ -28,6 +28,17 @@ describe('CI-02 a selection above the share limit selects all with ABOVE_THRESHO
     expect([out.all, out.tests.length]).toEqual([false, 10]);
   });
 
+  it('CI-02 the limit is strict: exactly 50% passes at maxFraction 0.5 and trips at 0.4', async () => {
+    const at = async (maxFraction: number) => {
+      const r = repo(suite(20, 10), { ...BASE_CONFIG, ci: { selection: { maxFraction } } }).commit().write(touch);
+      return affectedTests(r.dir, r.ctx().config, 'HEAD');
+    };
+    const edge = await at(0.5);
+    const over = await at(0.4);
+    expect([edge.all, edge.tests.length, edge.totals.tests, over.all, over.code]).toEqual([false, 10, 20, true, 'ABOVE_THRESHOLD']);
+    expect(over.reason).toBe('50% of the suite is selected, above the 40% limit');
+  });
+
   it('CI-02 a suite under ci.selection.minTests never trips the limit', async () => {
     const r = repo(suite(19, 19)).commit().write(touch);
     const out = await affectedTests(r.dir, r.ctx().config, 'HEAD');
