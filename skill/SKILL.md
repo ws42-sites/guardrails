@@ -30,7 +30,7 @@ If a test conflicts with the spec, seems impossible, or would need a special cas
 - In a PR branch add `--fails-on-base`: every new or changed test must fail on the base branch and pass on yours [TEST-11]. A test that already passes on base doesn't test your change.
 - Run `npx guardrails labels plan --base origin/<base>` for an advisory summary (always exits `0`) of any code-owner approval labels the PR will need.
 - For TEST-8, MCP `guardrails_mutants` (or `npx guardrails mutants --base origin/<base>`) lists surviving mutants (file, line, mutator). Kill them with real assertions. Never report a mutation score yourself; CI recomputes it.
-- For a rule you don't understand, run `guardrails_explain_rule { id }` or `npx guardrails explain <ID>` (omit `<ID>` to list all 49 rules). Use `npx guardrails --help` or `npx guardrails <command> --help` for CLI usage.
+- For a rule you don't understand, run `guardrails_explain_rule { id }` or `npx guardrails explain <ID>` (omit `<ID>` to list all 50 rules). Use `npx guardrails --help` or `npx guardrails <command> --help` for CLI usage.
 
 ## Never do these (they block, and a human has to approve them)
 - Delete or loosen an existing test, remove an `expect`, or swap `toEqual` for `toMatchObject`/`toContain`, or `toBe` for `toBeTruthy` [TEST-7].

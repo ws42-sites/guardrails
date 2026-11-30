@@ -19,7 +19,7 @@ Coding agents optimise for a green build. Left alone, they delete the failing te
 - **Locks the rules.** Agent hooks for Claude Code, Gemini CLI, Antigravity and Codex CLI deny edits to the config, baseline, CI files and spec-tagged tests. Agents stop and flag conflicts instead of bending tests (FLAG-1).
 - **Keeps docs and ops tidy.** One `AGENTS.md` instruction file, a top-level doc allowlist and length cap, plus opt-in standards for `RUNBOOK.md`, change-scoped CI and test-suite health.
 
-There are 49 rules. `npx guardrails explain` lists them, and `npx guardrails explain <ID>` prints why a rule exists and how to fix a finding. The same catalogue ships in the package as `RULES.md`.
+There are 50 rules. `npx guardrails explain` lists them, and `npx guardrails explain <ID>` prints why a rule exists and how to fix a finding. The same catalogue ships in the package as `RULES.md`.
 
 ## A weakened assertion
 
@@ -136,11 +136,11 @@ Global options where applicable: `--cwd <dir>`, `--base <ref>`, `--labels <a,b>`
 | `guardrails --help` | Print CLI commands and options (exit `0`; unknown commands exit `2`) |
 | `guardrails init [--owner @handle] [--base main] [--preset site\|small-business] [--force]` | Scaffold or safely merge config, agent files, CODEOWNERS, workflow and hooks |
 | `guardrails init runbook [--force]` | Write `RUNBOOK.md`, stub standard scripts, update `TESTING.md` and suite baseline, and enable `runbook`, `ci`, `testSuite` |
-| `guardrails check [--base ref] [--fails-on-base] [--clock-shift] [--mutation] [--mutate globs] [--review] [--only groups] [--no-knip] [--specs IDs]` | Run checks (`--only`: `docs,runbook,ci,suite,setup,tests,lint,arch,gaming,flags,scope,journeys,failbase,clock,mutation,review`). Exit `1` on blocking findings |
+| `guardrails check [--base ref] [--fails-on-base] [--clock-shift] [--mutation] [--mutate globs] [--review] [--only groups] [--no-knip] [--specs IDs]` | Run checks (`--only`: `docs,runbook,ci,suite,setup,tests,lint,arch,gaming,flags,scope,journeys,failbase,clock,mutation,languages,review`). Exit `1` on blocking findings |
 | `guardrails report [--format text\|json\|markdown] [--report <file>]` | Run checks and print a report (exit `0`), or re-render a saved JSON `--report` without re-running |
 | `guardrails baseline [--force]` | Create or ratchet `.guardrails/baseline.json` (only shrinks unless `--force`) |
 | `guardrails specs [--format json]` | Print spec matrix: ID, tier, test count and behaviour |
-| `guardrails explain [ID]` | List all 49 rules, or explain one (exit `2` if unknown) |
+| `guardrails explain [ID]` | List all 50 rules, or explain one (exit `2` if unknown) |
 | `guardrails validate-test <ID> [--file f] [--lines n] [--base ref]` | Pre-flight check before writing a test (exit `1` on problems, `2` if `<ID>` missing) |
 | `guardrails flag <ID> "<reason>" [--file f]` | Record a spec/test conflict (`reason` ≥ 10 chars) in `.guardrails/flags.json` (blocks merge via FLAG-1) |
 | `guardrails mutants [--base ref] [--mutate globs]` | Recompute surviving Stryker mutants for changed files (JSON) |
@@ -185,7 +185,7 @@ For static sites without adding a repo dependency, run `npx -y @ws42ca/guardrail
 - Guardrails is not a test runner. It reads the tests you already have and runs the commands you configure.
 - It does not scan the repo for secrets. The CI workflow runs gitleaks for SEC-1.
 - `guardrails check` does not call a model. `journeys draft` can call one when an API key is set; `--dry-run` does not.
-- The test rules target Vitest on JavaScript and TypeScript. Journey end-to-end tests target Playwright. Other runners are not parsed.
+- The test rules target Vitest on JavaScript and TypeScript. Journey end-to-end tests target Playwright. Other runners are not parsed. Rule CHECK-1 reports code in other languages, such as Python, Rust or Go, so it never passes unread: it blocks when the project has nothing Guardrails can read and warns when part of it is unread.
 - Mutation testing is optional. It needs `@stryker-mutator/core` and `@stryker-mutator/vitest-runner` installed, and it runs only when you pass `--mutation`.
 - JRN-5, the journey visual diff, is not implemented. Leave `journeys.visual.enabled` false.
 - ESLint stays on 8.57.1, which is end of life. Current `npm audit` results do not list a high or critical issue in ESLint. The checker calls the ESLint 8 library API (`useEslintrc: false`, an eslintrc `overrideConfig`, and constructor `plugins`). ESLint 9 removed that API. `@typescript-eslint/parser` 7 and `eslint-plugin-vitest` 0.4.1 match those calls, and TEST-5 checks their messages.

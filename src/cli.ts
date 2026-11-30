@@ -77,7 +77,7 @@ Options
   --fails-on-base      Also run TEST-11 (new/changed tests must fail on base); needs --base
   --specs <IDs>        Spec IDs this task implements (SCOPE-1; default $GUARDRAILS_SPECS)
   --no-knip            Skip ARCH-3 reachability
-  --only <groups>      Comma list: docs,runbook,ci,suite,setup,tests,lint,arch,gaming,flags,scope,journeys,failbase,clock,mutation
+  --only <groups>      Comma list: docs,runbook,ci,suite,setup,tests,lint,arch,gaming,flags,scope,journeys,failbase,clock,mutation,languages
   --format <f>         text (default) | json | markdown
   --cwd <dir>          Project root (default: current directory)
   --owner <@handle>    init: CODEOWNERS owner
