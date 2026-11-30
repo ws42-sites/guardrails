@@ -12,6 +12,7 @@ import { TAG_HINT, bridgedLanguage, readBridged, readBridgedAt, type Bridged } f
 import { LEGACY_LABELS, hasLabel } from '../labels.js';
 import { testRunnerChanges } from './runner-config.js';
 import { scriptChainChanges } from './runner-scripts.js';
+import { ratchetChanges } from '../misses.js';
 
 const dedupeChanges = (cs: { file: string; what: string }[]): { file: string; what: string }[] =>
   cs.filter((c, i) => cs.findIndex((o) => o.file === c.file && o.what === c.what) === i);
@@ -358,11 +359,18 @@ export function compareConfigs(before: Json, after: Json, path = ''): string[] {
     return out;
   }
   if (typeof before === 'number' && typeof after === 'number') {
+    // 0 turns the stale-nightly rule off, so it is the loosest value even though it is the smallest.
+    if (path === 'ci.nightly.maxAgeDays') { if (before !== 0 && (after === 0 || after > before)) out.push(`${path}: ${before} -> ${after}`); return out; }
     if (LOOSER_WHEN_BIGGER.test(path) ? after > before : after < before) out.push(`${path}: ${before} -> ${after}`);
     return out;
   }
   if (typeof before === 'string' && typeof after === 'string' && path.startsWith('rules.')) {
     if ((MODE_RANK[after] ?? 2) < (MODE_RANK[before] ?? 2)) out.push(`${path}: ${before} -> ${after}`);
+    return out;
+  }
+  // Moving a ratchet file leaves the old one behind, so the new one starts empty.
+  if (/^ci\.misses\.(file|learnedEdges)$/.test(path) && typeof before === 'string' && typeof after === 'string') {
+    if (after !== before) out.push(`${path}: ${before} -> ${after}`);
     return out;
   }
   if (path.startsWith('specs.items.') && path.endsWith('.tier') && typeof before === 'string' && typeof after === 'string') {
@@ -430,6 +438,15 @@ function configWeakening(ctx: CheckContext, mb: string, v: Violation[], files: s
     const b = thresholdNumbers(readText(ctx.cwd, f));
     for (const [k, n] of Object.entries(a))
       if (k in b && b[k] < n) v.push(violation('TEST-7', f, `threshold ${k} lowered ${n} -> ${b[k]}.`, `thr:${k}`));
+  }
+  // The misses ledger and learned edges are ratchets: they may only grow. Read at the base paths, so moving the file does not dodge this.
+  if (before.some((s) => s !== null) && !ctx.labels.includes(ctx.config.labels.configApproved)) {
+    try {
+      const m = configFromSources(before[0], before[1]).ci.misses;
+      const read = (f: string): string | null => { try { return readText(ctx.cwd, f); } catch { return null; } };
+      for (const c of ratchetChanges({ misses: m.file, learned: m.learnedEdges }, (f) => showAt(ctx.cwd, mb, f), read))
+        v.push(violation('TEST-7', c.file, `ratchet file loosened: ${c.what}. Selection misses are only ever added; a code owner must add the "${ctx.config.labels.configApproved}" label, which approves removing them.`, `ratchet:${c.file}:${c.what}`));
+    } catch {}
   }
   const bl = ctx.config.baselineFile;
   const oldBl = showAt(ctx.cwd, mb, bl);
