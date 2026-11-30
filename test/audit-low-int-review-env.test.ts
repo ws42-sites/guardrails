@@ -17,6 +17,8 @@ describe('REVIEW-01 review.envAllowlist is part of the config schema', () => {
   });
 
   it.each(['1BAD', 'A=B', 'has space', '', 'A-B', 'A;rm'])('REVIEW-01 rejects the name %j', (name) => {
+    // A good name is accepted, so the throw below is about this name and not about an unknown key.
+    expect(parseConfig({ version: 1, review: { envAllowlist: ['GOOD_NAME'] } }).review.envAllowlist).toEqual(['GOOD_NAME']);
     expect(() => parseConfig({ version: 1, review: { envAllowlist: [name] } })).toThrow();
   });
 });
@@ -35,11 +37,14 @@ describe('REVIEW-02 the allowlist comes from the base branch config', () => {
 
   it('REVIEW-02 does not forward a variable that is not listed', async () => {
     vi.stubEnv('REVIEW_API_KEY', 'key-1');
-    const cfg = config({ provider: 'command', command: sees('REVIEW_API_KEY') });
-    const r = tree({ 'a.ts': 'new' });
+    vi.stubEnv('UNLISTED_KEY', 'key-2');
+    const command = sees('UNLISTED_KEY');
+    const cfg = config({ provider: 'command', command, envAllowlist: ['REVIEW_API_KEY'] });
+    // The base lists another name, so the reviewer runs; the unlisted variable must still be missing from its environment.
+    const r = tree({ 'a.ts': 'new' }, '', { 'guardrails.config.json': baseJson({ provider: 'command', command, envAllowlist: ['REVIEW_API_KEY'] }) });
     const out = await review(r.dir, cfg, { base: 'base' });
     vi.unstubAllEnvs();
-    expect(out.verdict).toBe('fail');
+    expect(out).toEqual({ verdict: 'fail', findings: [{ file: 'a.ts', message: 'UNLISTED_KEY missing' }] });
   });
 
   it('REVIEW-02 a PR that adds a name to the list does not get it forwarded', async () => {

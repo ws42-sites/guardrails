@@ -13,6 +13,7 @@ describe('SETUP-01 a Jest setup file must really call expect.hasAssertions', () 
   });
 
   it('accepts a real call, and ignores a decoy Jest config in a plain folder', () => {
+    expect(jest({ 'jest.config.js': cfg, 's.ts': '// expect.hasAssertions();\n' })).toEqual(['TEST-9']);
     expect(jest({ 'jest.config.js': cfg, 's.ts': real })).toEqual([]);
     expect(jest({ 'jest.config.js': '', 'tools/jest.config.js': cfg, 's.ts': real })).toEqual(['TEST-9']);
   });

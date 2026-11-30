@@ -26,12 +26,28 @@ describe('CI-02 a selection above the share limit selects all with ABOVE_THRESHO
     const r = repo(suite(20, 10)).commit().write(touch);
     const out = await affectedTests(r.dir, r.ctx().config, 'HEAD');
     expect([out.all, out.tests.length]).toEqual([false, 10]);
+    expect([out.code ?? null, out.edges.length, out.totals]).toEqual([null, 10, { tests: 20, e2e: 0 }]);
+  });
+
+  it('CI-02 the limit is strict: exactly 50% passes at maxFraction 0.5 and trips at 0.4', async () => {
+    const at = async (maxFraction: number) => {
+      const r = repo(suite(20, 10), { ...BASE_CONFIG, ci: { selection: { maxFraction } } }).commit().write(touch);
+      return affectedTests(r.dir, r.ctx().config, 'HEAD');
+    };
+    const edge = await at(0.5);
+    const over = await at(0.4);
+    expect([edge.all, edge.tests.length, edge.totals.tests, over.all, over.code]).toEqual([false, 10, 20, true, 'ABOVE_THRESHOLD']);
+    expect(over.reason).toBe('50% of the suite is selected, above the 40% limit');
   });
 
   it('CI-02 a suite under ci.selection.minTests never trips the limit', async () => {
     const r = repo(suite(19, 19)).commit().write(touch);
     const out = await affectedTests(r.dir, r.ctx().config, 'HEAD');
     expect([out.all, out.tests.length]).toEqual([false, 19]);
+    // Lowering minTests to the suite size turns the same 100% selection into ABOVE_THRESHOLD, so the floor is what spared it.
+    const floor = repo(suite(19, 19), { ...BASE_CONFIG, ci: { selection: { minTests: 19 } } }).commit().write(touch);
+    const lowered = await affectedTests(floor.dir, floor.ctx().config, 'HEAD');
+    expect([lowered.all, lowered.code]).toEqual([true, 'ABOVE_THRESHOLD']);
   });
 
   it('CI-02 ci.selection.maxFraction and minTests are read from the config', async () => {
@@ -61,5 +77,6 @@ describe('CI-02 docs-only changes and changed tests', () => {
     r.write({ 'src/lib/y.ts': "import './x';\nexport const y = 2;\n" });
     const out = await affectedTests(r.dir, r.ctx().config, 'HEAD');
     expect([out.all, out.tests]).toEqual([false, ['src/lib/c.test.ts']]);
+    expect(out.edges).toEqual([{ test: 'src/lib/c.test.ts', kind: 'import', path: 'src/lib/y.ts' }]);
   });
 });

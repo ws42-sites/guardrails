@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { run } from './runner.js';
 import { affectedTests, releaseSelection } from './affected.js';
 import { buildProof } from './affected-proof.js';
-import { resolveDepth } from './depth.js';
+import { type Depth, resolveDepth } from './depth.js';
 import { toJson, toMarkdown, toText } from './report.js';
 import { RULES, ruleInfo } from './rules.js';
 import { loadConfig } from './config.js';
@@ -26,6 +26,13 @@ const fail = (e: unknown) => ({ ...text(`error: ${e instanceof Error ? e.message
 const cwdArg = z.string().optional().describe('Project root. Defaults to the server working directory (or GUARDRAILS_CWD).');
 const depthArg = z.enum(['dev', 'merge', 'release']).optional().describe('dev: changes against HEAD (partial). merge: changes against the base. release: everything, ignoring the base. Default: GUARDRAILS_DEPTH, then the CI event, then merge.');
 const rootOf = (cwd?: string) => cwd ?? process.env.GUARDRAILS_CWD ?? process.cwd();
+
+/** The project root, its config and the depth (explicit, else GUARDRAILS_DEPTH or the CI event; undefined when none applies), shared by the two change-scoped tools. */
+function scopeOf(cwd: string | undefined, depth: Depth | undefined) {
+  const root = rootOf(cwd);
+  const cfg = loadConfig(root);
+  return { root, cfg, depth: depth ?? resolveDepth(undefined, process.env, cfg.baseBranch)?.depth };
+}
 
 const git = (cwd: string, ...args: string[]): string | null => {
   try {
@@ -92,9 +99,8 @@ ${toText(r)}`);
     inputSchema: { cwd: cwdArg, base: z.string().optional().describe('Git ref to compare with (default: the configured base branch). Ignored at dev and release depth.'), depth: depthArg },
   }, async ({ cwd, base, depth }) => {
     try {
-      const root = rootOf(cwd);
-      const cfg = loadConfig(root);
-      const d = depth ?? resolveDepth(undefined, process.env, cfg.baseBranch)?.depth ?? 'merge';
+      const { root, cfg, depth: resolved } = scopeOf(cwd, depth);
+      const d = resolved ?? 'merge';
       const a = d === 'release' ? releaseSelection(root, cfg) : await affectedTests(root, cfg, d === 'dev' ? 'HEAD' : base ?? defaultBase(root).base ?? `origin/${cfg.baseBranch}`);
       return text(JSON.stringify(buildProof(a), null, 2));
     } catch (e) { return fail(e); }
@@ -105,8 +111,7 @@ ${toText(r)}`);
     inputSchema: { cwd: cwdArg, base: z.string().optional().describe('Git ref to compare with (default: the configured base branch). Ignored at dev and release depth.'), depth: depthArg },
   }, async ({ cwd, base, depth }) => {
     try {
-      const root = rootOf(cwd);
-      const d = depth ?? resolveDepth(undefined, process.env, loadConfig(root).baseBranch)?.depth;
+      const { root, depth: d } = scopeOf(cwd, depth);
       const chosen = base === undefined ? defaultBase(root) : { base, note: `diff mode: ${base} (as asked)` };
       const r = await run({ cwd: root, base: chosen.base, depth: d ?? (chosen.base ? 'merge' : 'dev'), changed: true });
       return text(JSON.stringify({

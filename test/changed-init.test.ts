@@ -39,6 +39,7 @@ describe('INIT-01 init adds a test:changed script that runs only the affected te
     expect(scripts(own)['test:changed']).toBe('vitest --changed');
     const again = fresh(app({ devDependencies: { vitest: '^2.0.0' } }));
     init({ cwd: again, owner: '@o' });
+    expect(scripts(again)['test:changed']).toBe('guardrails affected --run "vitest run"');
     expect(init({ cwd: again, owner: '@o' }).written).toEqual([]);
   });
 
