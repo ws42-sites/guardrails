@@ -158,7 +158,7 @@ Global options where applicable: `--cwd <dir>`, `--base <ref>`, `--labels <a,b>`
 | `guardrails journeys scaffold` | Create missing `playwright.cuj.config.ts` and `e2e/cuj/.gitkeep` |
 | `guardrails journeys generate-tests [--out e2e/cuj] [--check]` | Generate or verify (`--check`) standalone Playwright CUJ tests |
 | `guardrails journeys run --base-url <url> [--ids A,B] [--only-enforced]` | Execute generated journeys (exit `1` on enforced failure, `2` on usage/setup error, including `--ids` naming a journey with no run steps) |
-| `guardrails affected [--base ref] [--e2e] [--run "<cmd>"]` | List or run test files affected by the diff |
+| `guardrails affected [--base ref] [--e2e] [--run "<cmd>"] [--json] [--explain] [--proof path] [--verify proof.json]` | List or run test files affected by the diff. Runs everything, with a reason code, when a global file changed or the change cannot be traced. `--json` prints a `guardrails.selection/1` record, `--explain` says why each test runs, `--proof` saves the record and `--verify` recomputes it (exit `1` on any difference) |
 | `guardrails check-tests [--update-baseline] [--force] [--format text\|json\|markdown]` | Audit test suite health (SUITE-1..6); exit `1` on regressions above baseline |
 | `guardrails shard --shard i/n [--e2e] [--glob g] [--run "<cmd>"]` | Split files into size-balanced shards (`GUARDRAILS_SHARD` fallback) |
 | `guardrails smoke --url <url> [--sitemap] [paths]` | Read-only GET checks (`SMOKE_URL` overrides `--url`); exit `1` on status ≥ 400 |

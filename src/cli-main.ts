@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { checkLinks } from './links.js';
 import { parseArgs } from 'node:util';
 import { CLI_OPTIONS } from './cli-options.js';
@@ -10,6 +10,7 @@ import { init, initRunbook, type InitNotes } from './init.js';
 import { describeDetection, doctor, finishInit, installRemedy } from './summary.js';
 import { secretsCheck, smoke } from './runbook-cmds.js';
 import { affectedTests } from './affected.js';
+import { buildProof, explainLines, verifyProof } from './affected-proof.js';
 import { auditSuite, byKind, ratchetSuite, readSuiteBaseline, regressions, suiteMarkdown, toBaseline, writeSuiteBaseline } from './test-suite.js';
 import { shardFiles } from './shard.js';
 import { RULES, ruleInfo } from './rules.js';
@@ -41,7 +42,7 @@ Commands
   check-links <dir> [--require-contact]   Check built HTML references; exit 1 for broken links, 2 for bad usage
   smoke --url <u> [--sitemap] [paths]   Read-only GET of each path (default /); fails on a status >= 400. SMOKE_URL overrides --url
   secrets-check --require A,B -- <list cmd>   Fails unless every name appears in the provider's list output (never printed)
-  affected [--base ref] [--e2e] [--run "<cmd>"]   Tests affected by the change (dependency graph); --run appends them to <cmd>, all of them when a global file changed
+  affected [--base ref] [--e2e] [--run "<cmd>"] [--json] [--explain] [--proof <path>] [--verify <proof.json>]   Tests affected by the change (dependency graph); --run appends them to <cmd>, all of them when a global file changed or the change cannot be traced. --json prints guardrails.selection/1; --explain says why each test runs; --proof writes the JSON to a file; --verify recomputes a proof and exits 1 on any difference
   check-tests [--update-baseline] [--format text|json|markdown]   Test-suite audit (SUITE-1..6): banned patterns, 300-line cap, fixed sleeps, real clock in asserts, duplicate families, test/product ratio. Exit 1 on regressions vs the baseline
   shard --shard i/n [--e2e] [--glob g] [--run "<cmd>"]   Test files for shard i of n, balanced by size; --run appends them to <cmd>
   init runbook         Scaffold RUNBOOK.md, stub deploy/deploy:preview/rollback/smoke/secrets:check scripts, enable RUN-1..4
@@ -89,9 +90,11 @@ Options
   --cwd <dir>          Project root (default: current directory)
   --owner <@handle>    init: CODEOWNERS owner
   --preset <name>      init: site scaffold or starter journey drafts (small-business)
-  --json               scan, proposals: machine-readable output
+  --json               scan, proposals, affected: machine-readable output
+  --proof <path>       affected: write the selection proof (JSON) to a file
+  --verify <file>      affected: recompute a selection proof; exit 1 on any difference
   --all                scan: include proposals a person rejected before
-  --explain <id>       proposals: explain one proposal
+  --explain <id>       proposals: explain one proposal (affected: --explain takes no value)
   --include-inferred   proposals: also show guesses
   --accept <ids>       confirm: comma list of IDs, or recommended
   --reject <ids>       confirm: comma list of IDs to stop proposing
@@ -129,7 +132,11 @@ function commandHelp(command: string, subcommand?: string): string {
 }
 
 function parseCliArgs() {
+  // `affected --explain` is a plain flag; everywhere else --explain takes an id.
+  const argv = process.argv.slice(2);
+  const args = argv.includes('affected') ? argv.map((a) => (a === '--explain' ? '--explain-tests' : a)) : argv;
   return parseArgs({
+    args,
     allowPositionals: true,
     options: CLI_OPTIONS,
   });
@@ -161,10 +168,27 @@ export async function main(): Promise<number> {
   switch (cmd) {
     case 'affected': {
       const cfg = loadConfig(cwd);
+      if (values.verify) {
+        const diffs = await verifyProof(cwd, cfg, values.verify);
+        if (!diffs.length) { console.log(`affected: ${values.verify} reproduces`); return 0; }
+        console.error([`affected: ${values.verify} does not reproduce:`, ...diffs.map((d) => `  ${d}`)].join('\n'));
+        return 1;
+      }
       const a = await affectedTests(cwd, cfg, base ?? `origin/${cfg.baseBranch}`);
       const list = values.e2e ? a.e2e : a.tests;
+      const proof = buildProof(a);
+      if (values.proof) {
+        const refused = lockedOut(cwd, values.proof, 'affected');
+        if (refused !== null) return refused;
+        writeFileSync(resolve(cwd, values.proof), `${JSON.stringify(proof, null, 2)}\n`);
+      }
       console.error(a.all ? `affected: all (${a.reason})` : `affected: ${a.changed.length} changed file(s) -> ${list.length} test file(s)`);
-      if (!values.run) { for (const f of list) console.log(f); return 0; }
+      // With --run, stdout belongs to the runner, so the report goes to stderr.
+      const say = values.run ? console.error : console.log;
+      if (values.json) say(JSON.stringify(proof, null, 2));
+      else if (values['explain-tests']) for (const line of explainLines(a, values.e2e)) say(line);
+      else if (!values.run) for (const f of list) console.log(f);
+      if (!values.run) return 0;
       if (!list.length) { console.error('affected: nothing to run'); return 0; }
       // Stream the runner's output: suites can print more than a pipe flushes before exit.
       const r = spawnSync(`${values.run} ${list.map((f) => JSON.stringify(f)).join(' ')}`, { cwd, shell: true, stdio: 'inherit' });
