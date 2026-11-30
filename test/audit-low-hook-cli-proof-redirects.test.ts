@@ -12,4 +12,7 @@ it('LOCK-01 read-only commands with 2>&1 on a protected path are allowed while r
   const writes = ['echo hi > guardrails.config.json 2>&1', 'cat x 2>&1 > guardrails.config.json', 'sed -i s/a/b/ guardrails.config.json 2>&1', 'tee guardrails.config.json 2>&1 </dev/null'];
   expect(reads.map((c) => allowed(dir, c))).toEqual(reads.map(() => true));
   expect(writes.map((c) => allowed(dir, c))).toEqual(writes.map(() => false));
+  // A redirect does not hide a human-only command: a joined-up sub-command word and a journeys approve in the same disguise are refused too.
+  const hidden = ['npx guardrails con""firm 2>&1 | tail', 'npx guardrails journeys appr""ove CUJ-1 2>&1'];
+  expect(hidden.map((c) => allowed(dir, c))).toEqual(hidden.map(() => false));
 });
