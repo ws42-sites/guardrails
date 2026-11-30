@@ -247,7 +247,8 @@ export function detect(cwd: string, files: string[] = listFiles(cwd)): Detection
   else {
     const conv = CONVENTIONAL_ROOTS.filter((d) => dirs.has(d));
     sourceRoots = conv.length ? conv : ['src'];
-    if (conv.length) evidence.sourceRoots = 'conventional folders';
+    // "src" is only a placeholder when nothing was found; say so, or tiers that match no files look like real coverage.
+    evidence.sourceRoots = conv.length ? 'conventional folders' : 'no source folder found; "src" is only a default, set sourceRoots in guardrails.config.json';
   }
 
   const base = detectBase(cwd);

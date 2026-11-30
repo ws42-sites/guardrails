@@ -102,7 +102,7 @@ describe('CONFIRM-02 confirm adds without overwriting, validates the config, bas
     const lines = (readText(r.dir, LOG) ?? '').trim().split('\n').map((l) => JSON.parse(l));
     const first = file.proposals.find((p) => p.id === a);
     expect(lines).toHaveLength(2);
-    expect(Object.keys(lines[0]).sort()).toEqual(['accepted', 'alreadyPresent', 'at', 'by', 'digest', 'rejected', 'revision']);
+    expect(Object.keys(lines[0]).sort()).toEqual(['accepted', 'alreadyPresent', 'at', 'by', 'digest', 'rejected', 'rejectedKeys', 'revision']);
     expect(lines[0]).toMatchObject({ at: '2026-01-02T03:04:05.000Z', by: 'Pat', revision: file.revision, digest, alreadyPresent: [b], rejected: [c] });
     expect(lines[0].accepted).toEqual([{ id: a, kind: 'spec', source: 'observed', tool: 'fake', fragment: first?.fragment, evidence: first?.evidence }]);
     expect(lines[1]).toMatchObject({ accepted: [], alreadyPresent: [a] });

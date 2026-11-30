@@ -3,6 +3,9 @@
 /.guardrails/                  {{OWNER}}
 /.github/workflows/            {{OWNER}}
 /.github/CODEOWNERS            {{OWNER}}
+/.claude/settings.json         {{OWNER}}
+/.gemini/settings.json         {{OWNER}}
+/.agents/hooks.json            {{OWNER}}
 /AGENTS.md                     {{OWNER}}
 /.gitleaks.toml                {{OWNER}}
 /.gitleaksignore               {{OWNER}}

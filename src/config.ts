@@ -326,6 +326,8 @@ const configSchema = z
         timeoutSeconds: z.number().int().positive().default(300),
         maxDiffBytes: z.number().int().positive().default(200000),
         stub: z.object({ failOn: z.array(z.string().min(1)).default([]) }).strict().default({}),
+        /** Extra environment variable names (such as an API key) the command reviewer may see; everything else stays scrubbed. */
+        envAllowlist: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]),
         paths: globs.default(['**/auth/**', '**/*auth*.*', '**/*session*.*', '**/*token*.*']),
         onlyWhenRisky: z.boolean().default(true),
       })

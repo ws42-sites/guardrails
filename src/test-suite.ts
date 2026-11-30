@@ -11,6 +11,9 @@ export const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/;
 const CODE_FILE = /\.[cm]?[jt]sx?$/;
 const GENERATED = /(\.d\.ts|\.generated\.[^/]+|\.min\.[^/]+)$/;
 const SKIP_SEGMENTS = new Set(['node_modules', 'dist', 'build', 'out', 'coverage', 'vendor', 'fixtures', '__fixtures__', '.wrangler', '.astro', '.next', 'legacy', 'archive']);
+// Test files are skipped only under real third-party or generated folders. Ordinary names such as legacy or archive stay audited;
+// repos opt a folder out through testSuite.exclude, which is compared as a loosening list.
+const TEST_SKIP_SEGMENTS = new Set(['node_modules', 'dist', 'build', 'coverage', '__fixtures__', '.wrangler', '.astro', '.next']);
 const TEST_SEGMENTS = new Set(['test', 'tests', '__tests__', 'e2e']);
 const WORKSPACES = new Set(['apps', 'packages', 'services', 'libs', 'infra', 'semantic-packages']);
 
@@ -63,7 +66,7 @@ export function isSuiteTest(cfg: GuardrailsConfig, path: string): boolean {
   const p = norm(path);
   if (matchesAny(p, cfg.testSuite.exclude)) return false;
   if (!(TEST_FILE.test(p) || matchesAny(p, cfg.tests.globs) || matchesAny(p, cfg.journeys.e2eGlobs))) return false;
-  return CODE_FILE.test(p) && !dirs(p).some((s) => SKIP_SEGMENTS.has(s) && s !== 'fixtures');
+  return CODE_FILE.test(p) && !dirs(p).some((s) => TEST_SKIP_SEGMENTS.has(s));
 }
 
 export function isProduct(cfg: GuardrailsConfig, path: string): boolean {
@@ -219,7 +222,10 @@ export function toBaseline(a: SuiteAudit, maxLines: number): SuiteBaseline {
 
 export function readSuiteBaseline(cwd: string, file: string): SuiteBaseline | null {
   const p = joinInside(cwd, file);
-  return existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as SuiteBaseline) : null;
+  if (!existsSync(p)) return null;
+  try { return JSON.parse(readFileSync(p, 'utf8')) as SuiteBaseline; } catch (e) {
+    throw new Error(`${file} is not valid JSON (${(e as Error).message}). Repair it or regenerate it with "guardrails check-tests --update-baseline".`);
+  }
 }
 
 export function writeSuiteBaseline(cwd: string, file: string, b: SuiteBaseline): void {

@@ -16,7 +16,10 @@ export interface Hit extends Span {
   value: Lit;
   /** Property names of every object around the hit, outermost first, so a caller can see a `files` scope. */
   enclosing: string[][];
+  /** The literal values of each enclosing object's files / ignores / excludedFiles, parallel to `enclosing`, so a scope can be read, not just seen. */
+  scopes: Record<string, Lit>[];
 }
+const SCOPE_KEYS = ['files', 'ignores', 'excludedFiles'];
 
 interface Node {
   type: string;
@@ -130,11 +133,18 @@ export function findProperties(text: string, keys: readonly string[], json = fal
   const wanted = new Set(keys);
   const hits: Hit[] = [];
   const stack: string[][] = [];
+  const scopeStack: Record<string, Lit>[] = [];
   const visit = (n: Node) => {
     let pushed = false;
     if (n.type === 'ObjectExpression') {
       // A spread or computed key is kept as a placeholder so a caller can tell the object holds more than its named keys.
       stack.push((n.properties as Node[]).map((p) => (p.type === 'Property' ? (keyName(p) ?? '...') : '...')));
+      const scope: Record<string, Lit> = {};
+      for (const p of n.properties as Node[]) {
+        const k = p.type === 'Property' ? keyName(p) : null;
+        if (k !== null && SCOPE_KEYS.includes(k)) scope[k] = evaluate(p.value as Node);
+      }
+      scopeStack.push(scope);
       pushed = true;
     }
     // A named helper call such as ESLint's globalIgnores([...]) is read through its first argument, as if it were a property of that name.
@@ -142,14 +152,17 @@ export function findProperties(text: string, keys: readonly string[], json = fal
       const callee = n.callee as Node;
       const args = n.arguments as Node[];
       if (callee.type === 'Identifier' && wanted.has(callee.name as string))
-        hits.push({ key: callee.name as string, line: n.loc.start.line, endLine: n.loc.end.line, value: args[0] ? evaluate(args[0]) : bad('has no argument'), enclosing: stack.map((s) => [...s]) });
+        hits.push({ key: callee.name as string, line: n.loc.start.line, endLine: n.loc.end.line, value: args[0] ? evaluate(args[0]) : bad('has no argument'), enclosing: stack.map((s) => [...s]), scopes: scopeStack.map((s) => ({ ...s })) });
     }
     if (n.type === 'Property') {
       const k = keyName(n);
-      if (k !== null && wanted.has(k)) hits.push({ key: k, line: n.loc.start.line, endLine: n.loc.end.line, value: evaluate(n.value as Node), enclosing: stack.map((s) => [...s]) });
+      if (k !== null && wanted.has(k)) hits.push({ key: k, line: n.loc.start.line, endLine: n.loc.end.line, value: evaluate(n.value as Node), enclosing: stack.map((s) => [...s]), scopes: scopeStack.map((s) => ({ ...s })) });
     }
     for (const c of children(n)) visit(c);
-    if (pushed) stack.pop();
+    if (pushed) {
+      stack.pop();
+      scopeStack.pop();
+    }
   };
   try {
     const src = json ? `(${(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text)})` : text;

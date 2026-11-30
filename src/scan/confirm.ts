@@ -8,7 +8,7 @@ import { BASELINEABLE, collect, effectiveMode } from '../runner.js';
 import type { Violation } from '../types.js';
 import { readRepoText, safeWrite } from './evidence.js';
 import { inConfig, readScan, sameProposal, scanRepo } from './index.js';
-import { CONFIRMATIONS_FILE, SCAN_PRODUCER, canonicalJson, sha256, type Producer, type Proposal, type ScanFile } from './schema.js';
+import { CONFIRMATIONS_FILE, SCAN_PRODUCER, canonicalJson, identityOf, sha256, type Producer, type Proposal, type ScanFile } from './schema.js';
 
 export class ConfirmError extends Error {}
 
@@ -226,6 +226,8 @@ export async function confirmProposals(cwd: string, opts: ConfirmOptions): Promi
     accepted: toAdd.map((p) => ({ id: p.id, kind: p.kind, source: p.source, tool: p.tool, fragment: p.fragment, evidence: p.evidence })),
     alreadyPresent,
     rejected: rejectIds,
+    // What each rejected proposal was about, so the rejection holds when a nearby edit changes its id.
+    rejectedKeys: reviewed.file.proposals.filter((p) => rejectIds.includes(p.id)).map(identityOf),
   });
   try {
     safeWrite(cwd, CONFIRMATIONS_FILE, `${logText}${logText && !logText.endsWith('\n') ? '\n' : ''}${line}\n`);

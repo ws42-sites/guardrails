@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseConfig, loadConfig as loadProjectConfig, CONFIG_FILE, CONFIG_MD, LOCK_FLOOR_PATHS, type GuardrailsConfig } from './config.js';
-import { CLI_HUMAN_ONLY, GIT_REF_WRITE, JOURNEY_HUMAN_ONLY, TREE_WIPE, WRITE_VERBS, cdTarget, hiddenWrite, isPlainFlag, isReadOnly, redirects, splitSegments, stripPlainQuotes, tokenize, withoutProse } from './hook-shell.js';
+import { CLI_HUMAN_ONLY, GIT_SUB, JOURNEY_HUMAN_ONLY, TREE_WIPE, WRITE_VERBS, cdTarget, dropsAgentMarker, hiddenWrite, flatten, isPlainFlag, isReadOnly, obscuredEntry, redirects, splitSegments, runsHumanOnly, tokenize, withoutProse, writesGitRefs } from './hook-shell.js';
 import { isTestFile, matchesAny } from './util.js';
 
 export type Agent = 'claude' | 'gemini' | 'antigravity' | 'codex';
@@ -217,7 +217,7 @@ function patchHit(ctx: Ctx, dir: string, tokens: string[]): Hit | null {
   return null;
 }
 
-const DESTRUCTIVE = /\b(?:rm|rmdir|rd|del|erase|mv|move|ren|rename)\b|\b(?:Remove|Move|Rename)-Item\b|-delete\b|\bgit\s+(?:checkout|restore|rm|mv|stash|reset|clean|switch)\b/i;
+const DESTRUCTIVE = new RegExp(String.raw`\b(?:rm|rmdir|rd|del|erase|mv|move|ren|rename)\b|\b(?:Remove|Move|Rename)-Item\b|-delete\b|${GIT_SUB}(?:checkout|restore|rm|mv|stash|reset|clean|switch)\b`, 'i');
 
 /** What a shell command would touch that an agent may not: files it writes, locked files it names, folders it wipes. */
 function shellHit(ctx: Ctx, command: string, from: string): Hit | null {
@@ -291,8 +291,6 @@ function projectSetsUnlock(cwd: string): boolean {
 
 // `confirm` as an argument to any Guardrails entry point: option-first, npx with a version, or the built file run through node.
 const CONFIRM_FORM = /\bguardrails\b[^;&|\n]*\bconfirm\b|\b(?:dist\/)?cli(?:\.[cm]?js)?\b[^;&|\n]*\bconfirm\b/;
-// Ways to run a command without the agent marker: unset, an empty value (bare or quoted), or env -u / --unset.
-const AGENT_UNSET = String.raw`unset\s+GUARDRAILS_AGENT|GUARDRAILS_AGENT=\s*(?:\s|$|""|'')|\benv\b[^;&|\n]*(?:-u\s*|--unset[= ])GUARDRAILS_AGENT`;
 
 /** Decide whether an agent tool call may run. Never throws: a broken guard must not wedge the agent. */
 export function guard(payload: Payload, env: NodeJS.ProcessEnv = process.env): GuardResult {
@@ -317,14 +315,20 @@ export function guard(payload: Payload, env: NodeJS.ProcessEnv = process.env): G
     const hit = fileHit(ctx, abs(target));
     if (hit) return { allow: false, path: hit.path, reason: `guardrails: ${hit.path} is protected (${hit.why}). ${tip}` };
   }
-  if (command && CONFIRM_FORM.test(command))
+  // The same text again with quotes and escapes joined up, as the shell would: `con""firm` is `confirm`.
+  const flat = command ? flatten(command) : '';
+  if (command && (CONFIRM_FORM.test(command) || CONFIRM_FORM.test(flat)))
     return { allow: false, reason: `guardrails: agents may not run "guardrails confirm". Only a person can accept proposals. Show them with npx guardrails proposals (or guardrails_scan_proposals) and give the user the exact confirm command to run themselves.` };
-  if (command && (JOURNEY_HUMAN_ONLY.test(command) || /\binit\b.*--preset/.test(command) || new RegExp(`${UNLOCK_ENV}|${AGENT_UNSET}`).test(command)))
+  // This wording is part of the hook's contract (agents and the CUJ-HOOK journey read it), so the newer
+  // env -i / built-up sub-command denials get their own message below instead of extending this one.
+  if (command && (JOURNEY_HUMAN_ONLY.test(command) || JOURNEY_HUMAN_ONLY.test(flat) || /\binit\b.*--preset/.test(command) || flat.includes(UNLOCK_ENV) || command.includes(UNLOCK_ENV) || dropsAgentMarker(command)))
     return { allow: false, reason: `guardrails: agents may not add, approve or unlock journeys, tests or guardrails. ${tip}` };
+  if (command && obscuredEntry(command))
+    return { allow: false, reason: `guardrails: agents may not run guardrails through env -i, env -S, exec -c, sudo or a built-up sub-command. ${tip}` };
   // The spec-test lock compares against the base ref; rewriting that ref would unlock every spec-tagged test.
-  if (command && splitSegments(command).some((seg) => GIT_REF_WRITE.test(stripPlainQuotes(seg))))
+  if (command && splitSegments(command).some((seg) => writesGitRefs(seg)))
     return { allow: false, reason: `guardrails: agents may not rewrite git refs or remotes (update-ref, symbolic-ref, fetch into a ref, remote changes, branch -f): the spec-test lock reads them. ${tip}` };
-  if (command && !isPlainFlag(command) && CLI_HUMAN_ONLY.test(command))
+  if (command && !isPlainFlag(command) && (CLI_HUMAN_ONLY.test(command) || CLI_HUMAN_ONLY.test(flat) || runsHumanOnly(command)))
     return { allow: false, reason: `guardrails: agents may not run init, baseline --force, check-tests --update-baseline or ledger writes: they overwrite or reset locked files. A person runs them. ${tip}` };
   if (command) {
     // apply_patch text can arrive through any shell (a heredoc), not only the apply_patch tool.

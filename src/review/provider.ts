@@ -15,7 +15,10 @@ export const INSTRUCTIONS = 'Review only this code and test output. Report real 
 export const reviewerError = (message: string): Verdict => ({ verdict: 'fail', findings: [{ file: 'guardrails.config.json', message: `reviewer error: ${message}` }] });
 export type Spawner = (command: string, options: { cwd: string; env: NodeJS.ProcessEnv; shell: true; stdio: 'pipe' }) => ChildProcessWithoutNullStreams;
 
-export function createReviewer(config: GuardrailsConfig['review'], spawner: Spawner = spawn): Reviewer {
+/** envAllowlist names the only extra variables (e.g. an API key) the command reviewer may see; everything else stays scrubbed. */
+export type ReviewerConfig = GuardrailsConfig['review'] & { envAllowlist?: string[] };
+
+export function createReviewer(config: ReviewerConfig, spawner: Spawner = spawn): Reviewer {
   return {
     name: config.provider,
     async review(input) {
@@ -40,7 +43,7 @@ export function createReviewer(config: GuardrailsConfig['review'], spawner: Spaw
       const cwd = mkdtempSync(join(tmpdir(), 'guardrails-review-'));
       try {
         const env: NodeJS.ProcessEnv = {};
-        for (const key of ['PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'TEMP', 'TMP']) if (process.env[key] !== undefined) env[key] = process.env[key];
+        for (const key of ['PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'TEMP', 'TMP', ...(config.envAllowlist ?? [])]) if (process.env[key] !== undefined) env[key] = process.env[key];
         return await new Promise<Verdict>((resolve) => {
           const child = spawner(config.command ?? '', { cwd, env, shell: true, stdio: 'pipe' });
           let output = '';

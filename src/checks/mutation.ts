@@ -63,7 +63,21 @@ function runStryker(ctx: CheckContext, targets: string[]): StrykerRun {
   if (!existsSync(report)) return { error: tail, code: r.code };
   // Stryker is run with thresholds.break null, so a non-zero exit means it crashed or timed out, whatever it left behind.
   if (r.code !== 0) return { error: tail, code: r.code, crashed: true };
-  return { json: JSON.parse(readFileSync(report, 'utf8')) };
+  return { json: readReport(report) };
+}
+
+/** A truncated or shape-less report must say which rule and file it broke, not surface as a bare JSON error. The error classes stay SyntaxError/TypeError. */
+function readReport(report: string): { files: Record<string, StrykerFile> } {
+  let json: unknown;
+  try {
+    json = JSON.parse(readFileSync(report, 'utf8'));
+  } catch (e) {
+    throw new SyntaxError(`TEST-8 (mutation): the Stryker report is malformed or truncated, so no mutation score can be trusted (${(e as Error).message}).`);
+  }
+  const files = (json as { files?: unknown } | null)?.files;
+  if (!files || typeof files !== 'object' || Array.isArray(files))
+    throw new TypeError('TEST-8 (mutation): the Stryker report has no "files" object, so no mutation score can be trusted.');
+  return json as { files: Record<string, StrykerFile> };
 }
 
 /** Surviving / uncovered mutants for changed (or given) files, for guardrails_mutants. Always recomputed. */
@@ -84,7 +98,16 @@ export function survivingMutants(ctx: CheckContext): { mutants: SurvivingMutant[
 export function checkMutation(ctx: CheckContext): CheckOutput {
   const targets = mutationTargets(ctx);
   const r = runStryker(ctx, targets);
-  if ('skipped' in r) return { violations: [], metrics: [{ name: 'mutation', value: r.skipped, detail: r.detail }] };
+  if ('skipped' in r) {
+    // --mutation was asked for, so a missing Stryker must not look like a pass. Without the flag the metric stays informational.
+    if (ctx.options.mutation && r.skipped === 'not installed')
+      return { violations: [violation('TEST-8', '(mutation)', `mutation testing was requested for ${targets.length} file(s) but Stryker is not installed. ${r.detail}`, 'notinstalled')], metrics: [{ name: 'mutation', value: r.skipped, detail: r.detail }] };
+    const noTierFiles = ctx.config.mutation.tiers.every((t) => !ctx.config.tiers[t as 'T1' | 'T2']?.length);
+    const detail = ctx.options.mutation && !targets.length && noTierFiles
+      ? `${r.detail}; mutation.tiers (${ctx.config.mutation.tiers.join(', ')}) list no files in tiers, so mutation testing enforces nothing`
+      : r.detail;
+    return { violations: [], metrics: [{ name: 'mutation', value: r.skipped, detail }] };
+  }
   if ('error' in r) return { violations: [violation('TEST-8', '(mutation)', r.crashed ? `Stryker exited with code ${r.code}, so its report cannot be trusted: ${r.error}` : `Stryker did not produce a report (exit ${r.code}): ${r.error}`, r.crashed ? 'crashed' : 'noreport')] };
   const json = r.json;
   const v: Violation[] = [];

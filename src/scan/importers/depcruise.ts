@@ -4,6 +4,7 @@ import type { Draft, Producer, Skipped } from '../schema.js';
 import { MAX_EXEMPT, anyMatch, list, mayOverlap, sourceFiles, stableId, union } from './exempt.js';
 
 const CONFIG = /^\.dependency-cruiser\.(?:js|cjs|mjs|json|jsonc)$/;
+const BACKSLASH = String.fromCharCode(92);
 const PLAIN = /^(?:[A-Za-z0-9_@/-]|\\[.\-/@])+$/;
 const MAX_ALTERNATIVES = 20;
 
@@ -76,6 +77,31 @@ export function regexToGlobs(re: string): Translation {
   return { globs };
 }
 
+// The hand-written form "(^|/)(dist|coverage)(/|$)": a folder or file with that name, at the project root or anywhere below it.
+const ANY_DEPTH = '(^|/)';
+function anyDepthToGlobs(rest: string): Translation {
+  let body = rest;
+  let end: 'either' | 'exact' | 'prefix' = 'prefix';
+  if (body.endsWith('(/|$)')) {
+    body = body.slice(0, -5);
+    end = 'either';
+  } else if (body.endsWith('$') && !body.endsWith(BACKSLASH + '$')) {
+    body = body.slice(0, -1);
+    end = 'exact';
+  }
+  const group = /^\((?:\?:)?(.*)\)$/.exec(body)?.[1];
+  const alts = (group ?? body).split('|');
+  if (alts.length > MAX_ALTERNATIVES) return { why: `the pattern lists more than ${MAX_ALTERNATIVES} alternatives` };
+  if (!alts.every((a) => LITERAL.test(a))) return { why: 'the pattern is not a plain name or list of names' };
+  const globs: string[] = [];
+  for (const a of alts) {
+    const name = a.replace(/\\(.)/g, '$1');
+    const made = end === 'either' ? [`**/${name}`, `**/${name}/**`] : end === 'exact' ? [`**/${name}`] : [`**/${name}*`, `**/${name}*/**`];
+    for (const g of made) if (!globs.includes(g)) globs.push(g);
+  }
+  return { globs };
+}
+
 const LITERAL = /^(?:[A-Za-z0-9_@-]|\\[.\-@])+$/;
 
 /**
@@ -84,6 +110,7 @@ const LITERAL = /^(?:[A-Za-z0-9_@-]|\\[.\-@])+$/;
  */
 export function exclusionToGlobs(re: string): Translation {
   if (re.startsWith('^')) return regexToGlobs(re);
+  if (re.startsWith(ANY_DEPTH)) return anyDepthToGlobs(re.slice(ANY_DEPTH.length));
   const ends = re.endsWith('$') && !re.endsWith('\\$');
   const body = ends ? re.slice(0, -1) : re;
   const group = /^\((?:\?:)?(.*)\)$/.exec(body)?.[1];
@@ -120,22 +147,23 @@ interface Exclusions {
   include: string[] | null;
 }
 
-/** The exclusion settings under "options", as globs; a string is the plain reason one of them has no exact form. */
-function readExclusions(hits: Hit[]): Exclusions | string {
+/** The exclusion settings under "options", as globs; otherwise the plain reason one of them has no exact form, and where it sits. */
+function readExclusions(hits: Hit[]): Exclusions | { why: string; at: Hit } {
   const out: Exclusions = { exclude: [], follow: [], include: null };
   const seen = new Set<string>();
   // Only the options object counts: a reporter's own "filters" or a stray key deeper down says nothing about what was checked.
   for (const h of hits.filter((x) => x.enclosing.length === 2 && x.enclosing[0].includes('options'))) {
-    if (seen.has(h.key)) return `"${h.key}" is set more than once`;
+    const fail = (why: string) => ({ why, at: h });
+    if (seen.has(h.key)) return fail(`"${h.key}" is set more than once`);
     seen.add(h.key);
-    if (isUnreadable(h.value)) return `"${h.key}" ${unreadableReason(h.value)}`;
+    if (isUnreadable(h.value)) return fail(`"${h.key}" ${unreadableReason(h.value)}`);
     let v: Lit | undefined = h.value;
     if (isPlainObject(v) && !opaqueOf(v).length && Object.keys(v).every((k) => k === 'path')) v = v.path;
     const patterns = Array.isArray(v) && v.length === 0 ? [] : stringList(v);
-    if (!patterns) return `"${h.key}" is not a plain pattern or list of patterns`;
+    if (!patterns) return fail(`"${h.key}" is not a plain pattern or list of patterns`);
     const t = translateAll(patterns, exclusionToGlobs);
-    if ('why' in t) return `"${h.key}": ${t.why}`;
-    if (t.globs.length > MAX_EXEMPT) return `"${h.key}" lists too many patterns`;
+    if ('why' in t) return fail(`"${h.key}": ${t.why}`);
+    if (t.globs.length > MAX_EXEMPT) return fail(`"${h.key}" lists too many patterns`);
     if (h.key === 'exclude') out.exclude = t.globs;
     else if (h.key === 'doNotFollow') out.follow = t.globs;
     else out.include = patterns.length ? t.globs : null;
@@ -218,19 +246,25 @@ export const depcruiseRules: Producer = {
         skip({ line: 1, endLine: 1 }, 'This config is not at the project root. Its paths are relative to where it runs, so its rules are not imported.');
         continue;
       }
-      const { hits, error } = findProperties(text, ['forbidden', 'extends'], /\.jsonc?$/.test(file));
+      const { hits, error } = findProperties(text, ['forbidden', 'extends', 'allowed'], /\.jsonc?$/.test(file));
       if (error) {
         skip({ line: 1, endLine: 1 }, `This file could not be read as plain data (${error}), so none of its rules are imported.`);
         continue;
       }
       // Files the team left out of dependency-cruiser were never checked; each rule is compared with them below.
       const ex = readExclusions(findProperties(text, ['exclude', 'doNotFollow', 'includeOnly'], /\.jsonc?$/.test(file)).hits);
-      if (typeof ex === 'string') {
-        skip({ line: 1, endLine: 1 }, `This config leaves some files out of dependency-cruiser in a way Guardrails cannot translate exactly (${ex}), so none of its rules are imported.`);
+      if ('why' in ex) {
+        // Plain words and the exact line, so a newcomer knows what to change.
+        skip(ex.at, `This config leaves some files out of dependency-cruiser in a way Guardrails cannot translate exactly (the "${ex.at.key}" setting on line ${ex.at.line}: ${ex.why}), so none of this config's rules are imported. Rewrite it as plain names, such as "(^|/)(dist|coverage)(/|$)", or keep these rules in dependency-cruiser.`);
         continue;
       }
       const code = sourceFiles(ctx.files);
       for (const hit of hits) {
+        if (hit.key === 'allowed') {
+          // Only the top-level list is the whitelist; a nested "allowed" belongs to something else.
+          if (hit.enclosing.length <= 1) skip(hit, 'This config uses "allowed" rules (a whitelist of permitted imports). Guardrails does not import them, so they stay in dependency-cruiser.');
+          continue;
+        }
         if (hit.key === 'extends') {
           skip(hit, 'This config extends a preset. Preset rules are not imported.');
           continue;

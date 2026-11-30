@@ -8,13 +8,17 @@ export function checkSuite(ctx: CheckContext, files = listFiles(ctx.cwd)): Check
   const ts = ctx.config.testSuite;
   if (!ts.enabled) return { violations: [] };
   const audit = auditSuite(ctx.cwd, ctx.config, files);
-  const baseline = readSuiteBaseline(ctx.cwd, ts.baselineFile);
+  let baseline: SuiteBaseline | null;
+  try { baseline = readSuiteBaseline(ctx.cwd, ts.baselineFile); }
+  catch (e) { return { violations: [violation('CFG-1', ts.baselineFile, (e as Error).message, 'badjson')] }; }
   const v: Violation[] = regressions(audit, baseline).map((r) => violation(KINDS[r.kind].rule, r.file, r.message, r.key));
   if (!baseline && v.length) v.unshift(violation('SUITE-6', ts.baselineFile, `no test-suite baseline. Run "guardrails check-tests --update-baseline" and commit ${ts.baselineFile}.`, 'missing'));
   if (ctx.base && baseline) {
     const raw = showAt(ctx.cwd, mergeBase(ctx.cwd, ctx.base), ts.baselineFile);
     if (raw && !hasLabel(ctx.labels, ctx.config.labels.rebaseline, LEGACY_LABELS.baseline)) {
-      const before = JSON.parse(raw) as SuiteBaseline;
+      let before: SuiteBaseline;
+      try { before = JSON.parse(raw) as SuiteBaseline; }
+      catch { return { violations: [...v, violation('CFG-1', ts.baselineFile, `${ts.baselineFile} on the base branch is not valid JSON, so growth cannot be compared. Repair it on the base branch.`, 'badjson-base')] }; }
       // Entry by entry: byKind totals hide per-file growth and offsetting swaps, and the stored totals can be hand-edited.
       const up = (a: Record<string, number> | undefined, b: Record<string, number> | undefined, label: string) =>
         Object.entries(a ?? {}).filter(([k, n]) => n > (b?.[k] ?? 0)).map(([k, n]) => `${label} ${k} ${b?.[k] ?? 0} -> ${n}`);
