@@ -43,6 +43,10 @@ describe('CI-02 a selection above the share limit selects all with ABOVE_THRESHO
     const r = repo(suite(19, 19)).commit().write(touch);
     const out = await affectedTests(r.dir, r.ctx().config, 'HEAD');
     expect([out.all, out.tests.length]).toEqual([false, 19]);
+    // Lowering minTests to the suite size turns the same 100% selection into ABOVE_THRESHOLD, so the floor is what spared it.
+    const floor = repo(suite(19, 19), { ...BASE_CONFIG, ci: { selection: { minTests: 19 } } }).commit().write(touch);
+    const lowered = await affectedTests(floor.dir, floor.ctx().config, 'HEAD');
+    expect([lowered.all, lowered.code]).toEqual([true, 'ABOVE_THRESHOLD']);
   });
 
   it('CI-02 ci.selection.maxFraction and minTests are read from the config', async () => {
