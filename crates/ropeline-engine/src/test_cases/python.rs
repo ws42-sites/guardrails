@@ -1,8 +1,10 @@
 //! Python tests as pytest and unittest would discover them, found without importing anything.
 //!
-//! A test is a `test*` function at module level or in a suite class. A suite is a `Test*` class
-//! or a `TestCase` subclass of any name, directly or through another class in the same file.
-//! Functions nested in functions are never collected, and fixtures are not tests.
+//! A test is a `test*` function at module level or in a suite class. A suite is a `Test*` class,
+//! a `TestCase` subclass of any name, directly or through another class in the same file, or a
+//! subclass of a base imported from another module (a shared `BaseCase` is usually one).
+//! Functions nested in functions are never collected, fixtures are not tests, and only the last
+//! definition of a name in one block counts, as in Python.
 
 use super::{MAX_DEPTH, TestCase, choose_spec, hash_of, id_from_name, id_from_title, line_of};
 use crate::parsing::node_text;
@@ -42,6 +44,19 @@ const FAIL_NAMES: [&str; 8] = [
     "failIfAlmostEqual",
 ];
 
+/// Assertions one test may borrow from the helpers it calls, so a loop over helpers cannot make
+/// the matcher list grow with their product.
+const MAX_HELPER_MATCHERS: usize = 1_000;
+
+/// What the whole file says about its classes and functions, found before any test is read.
+struct Known {
+    /// Classes that are suites.
+    suites: HashSet<String>,
+    /// Non-test functions and methods holding assertions, by name, with those assertions. A test
+    /// that calls one has them counted as its own, one level deep.
+    helpers: HashMap<String, Vec<String>>,
+}
+
 /// A suite class on the way down: its name and what it passes on to the tests inside.
 struct Suite {
     name: String,
@@ -52,15 +67,55 @@ struct Suite {
 
 pub(super) fn read(root: Node<'_>, content: &[u8]) -> Vec<TestCase> {
     let mut found = Vec::new();
-    let suite_names = suite_names(root, content);
-    visit(root, content, &suite_names, &mut Vec::new(), &mut found, 0);
+    let known = Known {
+        suites: suite_names(root, content),
+        helpers: helper_matchers(root, content),
+    };
+    visit(root, content, &known, &mut Vec::new(), &mut found, 0);
     found
+}
+
+/// The assertions inside every function or method that is not itself a test, by name. The first
+/// definition of a name wins; functions nested in functions are not reachable by name.
+fn helper_matchers(root: Node<'_>, content: &[u8]) -> HashMap<String, Vec<String>> {
+    let mut helpers: HashMap<String, Vec<String>> = HashMap::new();
+    let none = HashMap::new();
+    let mut pending = vec![(root, 0usize)];
+    while let Some((node, depth)) = pending.pop() {
+        if depth > MAX_DEPTH {
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "function_definition" {
+                let (Some(name), Some(body)) = (
+                    child.child_by_field_name("name"),
+                    child.child_by_field_name("body"),
+                ) else {
+                    continue;
+                };
+                let name = node_text(name, content);
+                if name.starts_with("test") || helpers.contains_key(&name) {
+                    continue;
+                }
+                let mut collector = Collector::new(content, &none);
+                collector.collect(body, 0);
+                if !collector.matchers.is_empty() {
+                    helpers.insert(name, collector.matchers);
+                }
+                continue;
+            }
+            pending.push((child, depth + 1));
+        }
+    }
+    helpers
 }
 
 /// Every class in the file that is a suite, so a subclass of one is a suite too whatever its
 /// name. Classes inside functions are skipped: they are never collected.
 fn suite_names(root: Node<'_>, content: &[u8]) -> HashSet<String> {
     let mut classes: HashMap<String, Vec<String>> = HashMap::new();
+    let mut imports: HashSet<String> = HashSet::new();
     let mut pending = vec![(root, 0usize)];
     while let Some((node, depth)) = pending.pop() {
         if depth > MAX_DEPTH {
@@ -70,6 +125,10 @@ fn suite_names(root: Node<'_>, content: &[u8]) -> HashSet<String> {
         for child in node.named_children(&mut cursor) {
             match child.kind() {
                 "function_definition" => continue,
+                "import_statement" | "import_from_statement" => {
+                    imported_names(child, content, &mut imports);
+                    continue;
+                }
                 "class_definition" => {
                     if let Some(name) = child.child_by_field_name("name") {
                         classes
@@ -85,13 +144,29 @@ fn suite_names(root: Node<'_>, content: &[u8]) -> HashSet<String> {
     }
     classes
         .keys()
-        .filter(|name| derives_from_suite(name, &classes))
+        .filter(|name| derives_from_suite(name, &classes, &imports))
         .cloned()
         .collect()
 }
 
-/// The last dotted segment of each plain base: `unittest.TestCase` gives `TestCase`. Keyword
-/// arguments such as `metaclass=` are not bases.
+/// The names an import statement binds in this module: `from base import Case as C` gives `C`,
+/// `import pkg.sub` gives `pkg`. A star import binds nothing that can be named.
+fn imported_names(statement: Node<'_>, content: &[u8], imports: &mut HashSet<String>) {
+    let mut cursor = statement.walk();
+    for name in statement.children_by_field_name("name", &mut cursor) {
+        let bound = match name.kind() {
+            "aliased_import" => name.child_by_field_name("alias"),
+            _ => Some(name),
+        };
+        if let Some(bound) = bound {
+            let text = node_text(bound, content);
+            imports.insert(text.split('.').next().unwrap_or(&text).to_owned());
+        }
+    }
+}
+
+/// Each plain base as written: `unittest.TestCase` stays dotted. Keyword arguments such as
+/// `metaclass=` are not bases.
 fn base_names(class: Node<'_>, content: &[u8]) -> Vec<String> {
     let Some(bases) = class.child_by_field_name("superclasses") else {
         return Vec::new();
@@ -100,13 +175,19 @@ fn base_names(class: Node<'_>, content: &[u8]) -> Vec<String> {
     bases
         .named_children(&mut cursor)
         .filter(|base| matches!(base.kind(), "identifier" | "attribute"))
-        .map(|base| last_segment(&node_text(base, content)).to_owned())
+        .map(|base| node_text(base, content))
         .collect()
 }
 
-/// Whether `name` is a `Test*` class or reaches a `*TestCase` base through classes in this file.
+/// Whether `name` is a `Test*` class, reaches a `*TestCase` base through classes in this file, or
+/// has a base imported from another module, which pytest and unittest would run if it is a test
+/// case there. A `*Mixin` is the usual exception: it carries tests but never runs them alone.
 /// The visited set stops a cycle (`class A(B)` and `class B(A)`) from looping.
-fn derives_from_suite(name: &str, classes: &HashMap<String, Vec<String>>) -> bool {
+fn derives_from_suite(
+    name: &str,
+    classes: &HashMap<String, Vec<String>>,
+    imports: &HashSet<String>,
+) -> bool {
     let mut visited = HashSet::new();
     let mut pending = vec![name];
     while let Some(current) = pending.pop() {
@@ -116,24 +197,37 @@ fn derives_from_suite(name: &str, classes: &HashMap<String, Vec<String>>) -> boo
         if current.starts_with("Test") {
             return true;
         }
-        for base in classes.get(current).into_iter().flatten() {
+        for written in classes.get(current).into_iter().flatten() {
+            let base = last_segment(written);
             if base.ends_with("TestCase") {
                 return true;
             }
             if classes.contains_key(base) {
                 pending.push(base);
+            } else if !base.ends_with("Mixin")
+                && imports.contains(written.split('.').next().unwrap_or(written))
+            {
+                return true;
             }
         }
     }
     false
 }
 
+/// What one definition (or compound statement) in a block contributed, and the name it binds.
+struct Slot {
+    name: Option<String>,
+    cases: Vec<TestCase>,
+}
+
 /// Collects tests among the direct children of a module or class body, and among the blocks of
-/// the compound statements in it. Stops descending past [`MAX_DEPTH`].
+/// the compound statements in it. Stops descending past [`MAX_DEPTH`]. A name defined twice in one
+/// block keeps only its last definition, because Python binds only that one: the earlier test
+/// never runs.
 fn visit(
     container: Node<'_>,
     content: &[u8],
-    suite_names: &HashSet<String>,
+    known: &Known,
     suites: &mut Vec<Suite>,
     found: &mut Vec<TestCase>,
     depth: usize,
@@ -141,6 +235,7 @@ fn visit(
     if depth > MAX_DEPTH {
         return;
     }
+    let mut slots: Vec<Slot> = Vec::new();
     let mut cursor = container.walk();
     for child in container.named_children(&mut cursor) {
         let (definition, decorators) = if child.kind() == "decorated_definition" {
@@ -151,33 +246,57 @@ fn visit(
         } else {
             (child, Vec::new())
         };
+        let bound = definition
+            .child_by_field_name("name")
+            .map(|name| node_text(name, content));
+        let mut cases = Vec::new();
         match definition.kind() {
             "function_definition" => {
-                if let Some(case) = read_test(definition, child, &decorators, content, suites) {
-                    found.push(case);
+                cases.extend(read_test(
+                    definition,
+                    child,
+                    &decorators,
+                    content,
+                    known,
+                    suites,
+                ));
+            }
+            "class_definition" => {
+                if is_suite(definition, content, &known.suites)
+                    && let Some(body) = definition.child_by_field_name("body")
+                {
+                    suites.push(read_suite(definition, &decorators, content));
+                    visit(body, content, known, suites, &mut cases, depth + 1);
+                    suites.pop();
                 }
             }
-            "class_definition" if is_suite(definition, content, suite_names) => {
-                let Some(body) = definition.child_by_field_name("body") else {
-                    continue;
-                };
-                suites.push(read_suite(definition, &decorators, content));
-                visit(body, content, suite_names, suites, found, depth + 1);
-                suites.pop();
-            }
             kind if COMPOUND_STATEMENTS.contains(&kind) => {
-                visit_blocks(definition, content, suite_names, suites, found, depth + 1);
+                visit_blocks(definition, content, known, suites, &mut cases, depth + 1);
+                slots.push(Slot { name: None, cases });
+                continue;
             }
-            _ => {}
+            _ => continue,
         }
+        if let Some(name) = &bound {
+            for earlier in slots
+                .iter_mut()
+                .filter(|slot| slot.name.as_ref() == Some(name))
+            {
+                earlier.cases.clear();
+            }
+        }
+        slots.push(Slot { name: bound, cases });
     }
+    found.extend(slots.into_iter().flat_map(|slot| slot.cases));
 }
 
-/// The blocks of one compound statement and of its clauses, never its conditions or headers.
+/// The blocks of one compound statement and of its clauses, never its conditions or headers. A
+/// branch whose condition is a constant `False`, `0` or `None` never runs, and nothing after a
+/// constant-true branch of an `if` does.
 fn visit_blocks(
     statement: Node<'_>,
     content: &[u8],
-    suite_names: &HashSet<String>,
+    known: &Known,
     suites: &mut Vec<Suite>,
     found: &mut Vec<TestCase>,
     depth: usize,
@@ -185,13 +304,45 @@ fn visit_blocks(
     if depth > MAX_DEPTH {
         return;
     }
+    let is_if = statement.kind() == "if_statement";
+    let mut shadowed = false;
     let mut cursor = statement.walk();
     for child in statement.named_children(&mut cursor) {
         if child.kind() == "block" {
-            visit(child, content, suite_names, suites, found, depth + 1);
+            let constant = is_if
+                .then(|| constant_truth(statement.child_by_field_name("condition"), content))
+                .flatten();
+            if constant != Some(false) {
+                visit(child, content, known, suites, found, depth + 1);
+            }
+            shadowed |= constant == Some(true);
         } else if CLAUSES.contains(&child.kind()) {
-            visit_blocks(child, content, suite_names, suites, found, depth + 1);
+            if shadowed {
+                continue;
+            }
+            let constant = (child.kind() == "elif_clause")
+                .then(|| constant_truth(child.child_by_field_name("condition"), content))
+                .flatten();
+            if constant != Some(false) {
+                visit_blocks(child, content, known, suites, found, depth + 1);
+            }
+            shadowed |= constant == Some(true);
         }
+    }
+}
+
+/// What a condition that is a bare literal always evaluates to.
+fn constant_truth(condition: Option<Node<'_>>, content: &[u8]) -> Option<bool> {
+    let condition = condition?;
+    match condition.kind() {
+        "true" => Some(true),
+        "false" | "none" => Some(false),
+        "integer" => match node_text(condition, content).as_str() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -221,6 +372,7 @@ fn read_test(
     outer: Node<'_>,
     decorators: &[String],
     content: &[u8],
+    known: &Known,
     suites: &[Suite],
 ) -> Option<TestCase> {
     let name_node = function.child_by_field_name("name")?;
@@ -237,10 +389,11 @@ fn read_test(
     let suite = suites.iter().rev().find_map(|suite| suite.id.clone());
     // Python has no title string, so the title slot stays empty.
     let (spec, spec_source) = choose_spec(None, doc, id_from_name(&name), suite);
-    let mut matchers = Vec::new();
+    let mut collector = Collector::new(content, &known.helpers);
     if let Some(body) = function.child_by_field_name("body") {
-        collect_assertions(body, content, &mut matchers, 0);
+        collector.collect(body, 0);
     }
+    let matchers = collector.matchers;
     Some(TestCase {
         title: name,
         suites: suites.iter().map(|suite| suite.name.clone()).collect(),
@@ -317,25 +470,72 @@ fn docstring(definition: Node<'_>, content: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Assertion forms in source order, skipping nested functions and classes: their assertions
-/// belong to something else. Stops descending past [`MAX_DEPTH`].
-fn collect_assertions(node: Node<'_>, content: &[u8], matchers: &mut Vec<String>, depth: usize) {
-    if depth > MAX_DEPTH {
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        match child.kind() {
-            "function_definition" | "class_definition" => continue,
-            "assert_statement" => matchers.push("assert".to_owned()),
-            "call" => {
-                if let Some(matcher) = call_matcher(child, content) {
-                    matchers.push(matcher);
-                }
-            }
-            _ => {}
+/// Walks one test body for assertion forms in source order, skipping nested functions and
+/// classes: their assertions belong to something else.
+struct Collector<'a> {
+    content: &'a [u8],
+    helpers: &'a HashMap<String, Vec<String>>,
+    matchers: Vec<String>,
+    /// Assertions taken from helpers so far.
+    borrowed: usize,
+}
+
+impl<'a> Collector<'a> {
+    fn new(content: &'a [u8], helpers: &'a HashMap<String, Vec<String>>) -> Self {
+        Self {
+            content,
+            helpers,
+            matchers: Vec::new(),
+            borrowed: 0,
         }
-        collect_assertions(child, content, matchers, depth + 1);
+    }
+
+    /// Stops descending past [`MAX_DEPTH`].
+    fn collect(&mut self, node: Node<'_>, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "function_definition" | "class_definition" => continue,
+                "assert_statement" => self.matchers.push("assert".to_owned()),
+                "call" => self.record_call(child),
+                _ => {}
+            }
+            self.collect(child, depth + 1);
+        }
+    }
+
+    /// A call to a same-file helper that holds assertions counts those; any other call counts
+    /// when it is an assertion form itself.
+    fn record_call(&mut self, call: Node<'_>) {
+        if let Some(helper) = self.helper_for(call) {
+            let room = MAX_HELPER_MATCHERS.saturating_sub(self.borrowed);
+            let taken = helper.len().min(room);
+            self.matchers.extend_from_slice(&helper[..taken]);
+            self.borrowed += taken;
+        } else if let Some(matcher) = call_matcher(call, self.content) {
+            self.matchers.push(matcher);
+        }
+    }
+
+    /// The assertions of `check(..)`, `self.check(..)` or `cls.check(..)` when `check` is a
+    /// helper in this file.
+    fn helper_for(&self, call: Node<'_>) -> Option<&'a Vec<String>> {
+        let function = call.child_by_field_name("function")?;
+        let name = match function.kind() {
+            "identifier" => node_text(function, self.content),
+            "attribute" => {
+                let object = node_text(function.child_by_field_name("object")?, self.content);
+                if object != "self" && object != "cls" {
+                    return None;
+                }
+                node_text(function.child_by_field_name("attribute")?, self.content)
+            }
+            _ => return None,
+        };
+        self.helpers.get(&name)
     }
 }
 

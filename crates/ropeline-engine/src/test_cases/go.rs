@@ -8,7 +8,16 @@ use super::{
     MAX_DEPTH, SpecSource, TestCase, choose_spec, hash_of, id_from_name, id_from_title, line_of,
 };
 use crate::parsing::node_text;
+use std::cell::Cell;
+use std::collections::HashMap;
 use tree_sitter::Node;
+
+/// Source bytes of same-file functions that `t.Run` calls may pull in per file. A table can name
+/// one function in thousands of calls, so the copies are bounded.
+const MAX_RESOLVED_BYTES: usize = 4_000_000;
+/// Assertions one test may borrow from the helpers it calls, so a loop over helpers cannot make
+/// the matcher list grow with their product.
+const MAX_HELPER_MATCHERS: usize = 1_000;
 
 /// Methods on the testing parameter that fail the test.
 const FAILURES: [&str; 6] = ["Error", "Errorf", "Fatal", "Fatalf", "Fail", "FailNow"];
@@ -80,6 +89,11 @@ const SUITE_ASSERTIONS: [&str; 52] = [
 pub(super) fn read(root: Node<'_>, content: &[u8]) -> Vec<TestCase> {
     let mut cases = Vec::new();
     let suite_types = suite_types(root, content);
+    let ctx = Ctx {
+        content,
+        helpers: collect_helpers(root, content),
+        resolvable_bytes: Cell::new(MAX_RESOLVED_BYTES),
+    };
     let mut cursor = root.walk();
     for node in root.named_children(&mut cursor) {
         let kind = node.kind();
@@ -132,7 +146,13 @@ pub(super) fn read(root: Node<'_>, content: &[u8]) -> Vec<TestCase> {
             hash_node: node,
         };
         // The function sits one level under the file, so its body is two.
-        emit(case, body, 2, &param, objects, content, &mut cases);
+        let frame = Frame {
+            depth: 2,
+            param,
+            objects,
+            active: Vec::new(),
+        };
+        emit(case, Some(body), frame, &ctx, &mut cases);
     }
     cases
 }
@@ -157,8 +177,34 @@ struct Object {
     suite: bool,
 }
 
+/// A same-file function that takes the testing parameter: a helper the tests call, or a function
+/// a `t.Run` names. Its assertions are read once, with no helpers of its own (one level is enough
+/// to follow an extracted check).
+struct Helper<'t> {
+    param: String,
+    body: Node<'t>,
+    matchers: Vec<String>,
+}
+
+/// What the readers share across one file.
+struct Ctx<'t> {
+    content: &'t [u8],
+    helpers: HashMap<String, Helper<'t>>,
+    /// What is left of [`MAX_RESOLVED_BYTES`].
+    resolvable_bytes: Cell<usize>,
+}
+
+/// Where a body sits and what it inherits from the test around it.
+struct Frame {
+    /// How far the body sits below the file's root.
+    depth: usize,
+    param: String,
+    objects: Vec<Object>,
+    /// Functions already being read above this body, so a function that runs itself ends.
+    active: Vec<String>,
+}
+
 /// What one pass over a test's own body finds.
-#[derive(Default)]
 struct Scan<'t> {
     matchers: Vec<String>,
     skipped: bool,
@@ -167,6 +213,88 @@ struct Scan<'t> {
     objects: Vec<Object>,
     /// `Run` calls in source order, with whether each sat inside a loop and how deep it sat.
     subtests: Vec<(Node<'t>, bool, usize)>,
+    /// `run := func(t *testing.T) {...}` variables: the literal, and how deep its body sits.
+    locals: Vec<(String, Node<'t>, usize)>,
+    helpers: &'t HashMap<String, Helper<'t>>,
+    /// Assertions borrowed from helpers so far.
+    borrowed: usize,
+}
+
+impl<'t> Scan<'t> {
+    fn new(objects: Vec<Object>, helpers: &'t HashMap<String, Helper<'t>>) -> Self {
+        Self {
+            matchers: Vec::new(),
+            skipped: false,
+            objects,
+            subtests: Vec::new(),
+            locals: Vec::new(),
+            helpers,
+            borrowed: 0,
+        }
+    }
+}
+
+/// The top-level functions that take a `*testing.T` or `testing.TB`, with their assertions.
+fn collect_helpers<'t>(root: Node<'t>, content: &[u8]) -> HashMap<String, Helper<'t>> {
+    let mut helpers = HashMap::new();
+    let mut cursor = root.walk();
+    for node in root.named_children(&mut cursor) {
+        if node.kind() != "function_declaration" {
+            continue;
+        }
+        let (Some(name), Some(body), Some(param)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("body"),
+            helper_param(node, content),
+        ) else {
+            continue;
+        };
+        helpers.entry(node_text(name, content)).or_insert(Helper {
+            param,
+            body,
+            matchers: Vec::new(),
+        });
+    }
+    let none = HashMap::new();
+    for helper in helpers.values_mut() {
+        let mut scan = Scan::new(Vec::new(), &none);
+        walk(
+            helper.body,
+            &helper.param,
+            Flags::default(),
+            2,
+            content,
+            &mut scan,
+        );
+        helper.matchers = scan.matchers;
+    }
+    helpers
+}
+
+/// The name of the parameter that carries `*testing.T`, `testing.TB` or `*testing.TB`, wherever it
+/// sits in the list. An unnamed or blank parameter cannot be used, so it gives nothing.
+fn helper_param(function: Node<'_>, content: &[u8]) -> Option<String> {
+    let params = function.child_by_field_name("parameters")?;
+    let mut cursor = params.walk();
+    for declaration in params.named_children(&mut cursor) {
+        if declaration.kind() != "parameter_declaration" {
+            continue;
+        }
+        let ty = declaration.child_by_field_name("type")?;
+        if !matches!(
+            node_text(ty, content).as_str(),
+            "*testing.T" | "testing.TB" | "*testing.TB"
+        ) {
+            continue;
+        }
+        let mut names = declaration.walk();
+        return declaration
+            .children_by_field_name("name", &mut names)
+            .next()
+            .map(|name| node_text(name, content))
+            .filter(|name| name != "_");
+    }
+    None
 }
 
 /// Pushes `case`, then each subtest it declares, so output stays in source order. `depth` is how
@@ -174,18 +302,23 @@ struct Scan<'t> {
 /// recursion stops there too.
 fn emit<'t>(
     case: Case<'t>,
-    body: Node<'t>,
-    depth: usize,
-    param: &str,
-    objects: Vec<Object>,
-    content: &[u8],
+    body: Option<Node<'t>>,
+    frame: Frame,
+    ctx: &'t Ctx<'t>,
     out: &mut Vec<TestCase>,
 ) {
-    let mut scan = Scan {
+    let content = ctx.content;
+    let Frame {
+        depth,
+        param,
         objects,
-        ..Scan::default()
-    };
-    walk(body, param, Flags::default(), depth, content, &mut scan);
+        active,
+    } = frame;
+    let mut scan = Scan::new(objects, &ctx.helpers);
+    // A body that cannot be found (a function from another file) reads as empty.
+    if let Some(body) = body {
+        walk(body, &param, Flags::default(), depth, content, &mut scan);
+    }
     out.push(TestCase {
         title: case.title.clone(),
         suites: case.suites.clone(),
@@ -203,11 +336,9 @@ fn emit<'t>(
     let mut suites = case.suites;
     suites.push(case.title);
     let objects = scan.objects;
+    let locals = scan.locals;
     for (call, in_loop, call_depth) in scan.subtests {
-        let Some((title, literal, func)) = run_parts(call, content) else {
-            continue;
-        };
-        let Some(sub_body) = func.child_by_field_name("body") else {
+        let Some((title, literal, target)) = run_parts(call, content) else {
             continue;
         };
         let (spec, spec_source) = choose_spec(id_from_title(&title), None, None, case.spec.clone());
@@ -221,23 +352,63 @@ fn emit<'t>(
             each: !literal || in_loop,
             hash_node: call,
         };
-        // A suite's `s.Run("x", func() {...})` takes no parameter and keeps using the receiver.
-        let sub_param = match func_param_name(func, content) {
-            Some(name) => name,
-            None if has_parameters(func) => String::new(),
-            None => param.to_owned(),
+        // The function can be a literal, a variable bound to one, or a function in this file.
+        // Anything else still counts as a subtest, so deleting it shows, with nothing to read.
+        let mut sub_active = active.clone();
+        let (func, sub_depth) = match target.kind() {
+            // call -> arguments -> function literal -> body.
+            "func_literal" => (Some(target), call_depth + 3),
+            "identifier" => {
+                let name = node_text(target, content);
+                if active.contains(&name) {
+                    (None, 0)
+                } else {
+                    sub_active.push(name.clone());
+                    resolve_named(&name, &locals, ctx)
+                }
+            }
+            _ => (None, 0),
         };
-        // call -> arguments -> function literal -> body.
-        emit(
-            sub,
-            sub_body,
-            call_depth + 3,
-            &sub_param,
-            objects.clone(),
-            content,
-            out,
-        );
+        // A suite's `s.Run("x", func() {...})` takes no parameter and keeps using the receiver.
+        let sub_param = match func.and_then(|func| func_param_name(func, content)) {
+            Some(name) => name,
+            None if func.is_some_and(has_parameters) => String::new(),
+            None => param.clone(),
+        };
+        let frame = Frame {
+            depth: sub_depth,
+            param: sub_param,
+            objects: objects.clone(),
+            active: sub_active,
+        };
+        let sub_body = func.and_then(|func| func.child_by_field_name("body"));
+        emit(sub, sub_body, frame, ctx, out);
     }
+}
+
+/// The function a `t.Run` names: a local `run := func(...)` first, then a function declared in
+/// this file, with how deep its body sits. Each use draws on a per-file byte budget.
+fn resolve_named<'t>(
+    name: &str,
+    locals: &[(String, Node<'t>, usize)],
+    ctx: &'t Ctx<'t>,
+) -> (Option<Node<'t>>, usize) {
+    let found = locals
+        .iter()
+        .rev()
+        .find(|(local, _, _)| local == name)
+        .map(|(_, literal, depth)| (*literal, *depth))
+        .or_else(|| Some((ctx.helpers.get(name)?.body.parent()?, 2)));
+    let Some((function, depth)) = found else {
+        return (None, 0);
+    };
+    let size = function.end_byte() - function.start_byte();
+    let left = ctx.resolvable_bytes.get();
+    if size > left {
+        return (None, 0);
+    }
+    ctx.resolvable_bytes.set(left - size);
+    (Some(function), depth)
 }
 
 /// Where a node sits relative to the test's own body.
@@ -272,7 +443,10 @@ fn walk<'t>(
         | "type_switch_statement"
         | "select_statement"
         | "func_literal" => flags.conditional = true,
-        "short_var_declaration" | "assignment_statement" => bind_object(node, content, scan),
+        "short_var_declaration" | "assignment_statement" => {
+            bind_object(node, content, scan);
+            bind_local_function(node, depth, content, scan);
+        }
         "call_expression" => {
             if is_run_call(node, param, content) {
                 scan.subtests.push((node, flags.in_loop, depth));
@@ -295,6 +469,17 @@ fn record_call(
     content: &[u8],
     scan: &mut Scan<'_>,
 ) {
+    // `check(t, got)`: a same-file helper's assertions belong to the test that calls it.
+    if let Some(callee) = call.child_by_field_name("function")
+        && callee.kind() == "identifier"
+        && let Some(helper) = scan.helpers.get(&node_text(callee, content))
+    {
+        let room = MAX_HELPER_MATCHERS.saturating_sub(scan.borrowed);
+        let taken = helper.matchers.len().min(room);
+        scan.matchers.extend_from_slice(&helper.matchers[..taken]);
+        scan.borrowed += taken;
+        return;
+    }
     // `s.Require().Equal(...)` and `s.T().Errorf(...)`: look through the accessor call.
     if let Some(((recv, accessor), method)) = chained_parts(call, content)
         && ASSERT_PACKAGES.contains(&recv.as_str())
@@ -394,6 +579,28 @@ fn bind_object(node: Node<'_>, content: &[u8], scan: &mut Scan<'_>) {
     }
 }
 
+/// Records `run := func(t *testing.T) {...}`, so a later `t.Run("x", run)` can find its body.
+/// `depth` is the declaration's; the body sits three levels under it (list of values, function
+/// literal, body), and the literal's own depth is what `resolve_named` hands on.
+fn bind_local_function<'t>(node: Node<'t>, depth: usize, content: &[u8], scan: &mut Scan<'t>) {
+    let (Some(left), Some(right)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("right"),
+    ) else {
+        return;
+    };
+    if left.named_child_count() != 1 || right.named_child_count() != 1 {
+        return;
+    }
+    let (Some(target), Some(value)) = (left.named_child(0), right.named_child(0)) else {
+        return;
+    };
+    if target.kind() == "identifier" && value.kind() == "func_literal" {
+        scan.locals
+            .push((node_text(target, content), value, depth + 3));
+    }
+}
+
 /// Receiver name and type name of a method (`func (s *S) TestX()` gives `s` and `S`).
 fn receiver_of(method: Node<'_>, content: &[u8]) -> Option<(String, String)> {
     let receiver = method.child_by_field_name("receiver")?;
@@ -472,17 +679,15 @@ fn is_run_call(call: Node<'_>, param: &str, content: &[u8]) -> bool {
         && run_parts(call, content).is_some()
 }
 
-/// The title text, whether it was a string literal, and the function literal of a
-/// `t.Run(title, func(t *testing.T) { ... })` call.
+/// The title text, whether it was a string literal, and the function argument of a
+/// `t.Run(title, func(t *testing.T) { ... })` call. The function may also be a name or any other
+/// expression; the caller decides whether it can be read.
 fn run_parts<'t>(call: Node<'t>, content: &[u8]) -> Option<(String, bool, Node<'t>)> {
     let args = call.child_by_field_name("arguments")?;
     let mut cursor = args.walk();
     let mut named = args.named_children(&mut cursor);
     let title = named.next()?;
     let func = named.next()?;
-    if func.kind() != "func_literal" {
-        return None;
-    }
     let text = node_text(title, content);
     Some(match title.kind() {
         "interpreted_string_literal" | "raw_string_literal" => {
