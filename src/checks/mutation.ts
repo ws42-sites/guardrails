@@ -121,7 +121,7 @@ export function checkMutation(ctx: CheckContext): CheckOutput {
     detected += k;
     valid += n;
     const rel = file.replace(`${ctx.cwd}/`, '');
-    // "Stryker disable" hides mutants from the score, so a file that uses it proves nothing. (A file Stryker reports as all Ignored with no comment stays quiet: locked MUT-01 tests pin that.)
+    // A comment that tells Stryker to skip mutants hides them from the score, so a file that uses one proves nothing. (A file Stryker reports as all Ignored with no comment stays quiet: locked MUT-01 tests pin that.)
     if (STRYKER_DISABLE.test(readText(ctx.cwd, rel)))
       v.push(violation('TEST-8', rel, 'contains a "Stryker disable" comment, which hides mutants from the score. Remove it and kill the mutants with real assertions.', 'disabled'));
     if (!n) continue;

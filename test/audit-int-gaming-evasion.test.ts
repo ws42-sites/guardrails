@@ -70,6 +70,9 @@ describe('BAN-01 a disguised constant skip is still a skip', () => {
 
   it('BAN-01 still allows a condition that reads something real', async () => {
     const real = ['it.skipIf(flag as boolean)', 'it.skipIf(!flag!)', 'it.skipIf(process.env.CI === "1")', 'it.runIf(f())', 'it.skipIf(flag && true)'];
-    expect(await lint(`declare const flag: boolean;\ndeclare const f: () => boolean;\n${real.map((f) => `${f}${body}`).join('\n')}`)).toEqual([]);
+    const decls = 'declare const flag: boolean;\ndeclare const f: () => boolean;\n';
+    expect(await lint(`${decls}${real.map((f) => `${f}${body}`).join('\n')}`)).toEqual([]);
+    // A disguised constant next to the real conditions is the only line flagged.
+    expect(await lint(`${decls}${[...real, 'it.skipIf(true as boolean)'].map((f) => `${f}${body}`).join('\n')}`)).toEqual([8]);
   });
 });
