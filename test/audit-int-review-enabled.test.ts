@@ -29,5 +29,8 @@ describe('REVIEW-02 a PR cannot switch off a review the base branch turned on', 
     const r = pr({ ...REVIEW, enabled: false }, { ...REVIEW, enabled: false });
     const out = await review(r.dir, loadConfig(r.dir), { base: 'main' });
     expect(out.verdict).toBe('skipped');
+    // Skipping needs both sides off: once base has it on, the same PR is reviewed.
+    const on = pr(REVIEW, { ...REVIEW, enabled: false });
+    expect((await review(on.dir, loadConfig(on.dir), { base: 'main' })).verdict).toBe('fail');
   });
 });
