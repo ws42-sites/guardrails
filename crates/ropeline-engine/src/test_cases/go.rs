@@ -15,12 +15,75 @@ const FAILURES: [&str; 6] = ["Error", "Errorf", "Fatal", "Fatalf", "Fail", "Fail
 const SKIPS: [&str; 3] = ["Skip", "Skipf", "SkipNow"];
 /// Packages whose calls count as assertions, matching testify's names.
 const ASSERT_PACKAGES: [&str; 2] = ["assert", "require"];
+/// Methods on a testify object or suite that are not assertions: constructors, accessors and
+/// runners. Every other call on such an object counts, since testify has dozens of assertions.
+const NOT_ASSERTIONS: [&str; 9] = [
+    "New", "T", "SetT", "Run", "Require", "Assert", "Skip", "Skipf", "SkipNow",
+];
+/// testify's assertion methods. A suite receiver also carries helpers, setup and cleanup, so
+/// only these count there; a hollowed-out test that just calls `s.prepare()` stays at zero.
+const SUITE_ASSERTIONS: [&str; 52] = [
+    "Equal",
+    "NotEqual",
+    "EqualValues",
+    "NotEqualValues",
+    "EqualError",
+    "EqualExportedValues",
+    "Exactly",
+    "Same",
+    "NotSame",
+    "NoError",
+    "Error",
+    "ErrorIs",
+    "ErrorAs",
+    "ErrorContains",
+    "NotErrorIs",
+    "True",
+    "False",
+    "Nil",
+    "NotNil",
+    "Zero",
+    "NotZero",
+    "Empty",
+    "NotEmpty",
+    "Len",
+    "Contains",
+    "NotContains",
+    "ElementsMatch",
+    "Subset",
+    "NotSubset",
+    "Greater",
+    "GreaterOrEqual",
+    "Less",
+    "LessOrEqual",
+    "Positive",
+    "Negative",
+    "InDelta",
+    "InEpsilon",
+    "JSONEq",
+    "YAMLEq",
+    "Regexp",
+    "NotRegexp",
+    "Panics",
+    "NotPanics",
+    "PanicsWithValue",
+    "PanicsWithError",
+    "WithinDuration",
+    "Eventually",
+    "Never",
+    "FileExists",
+    "DirExists",
+    "Implements",
+    "IsType",
+];
 
 pub(super) fn read(root: Node<'_>, content: &[u8]) -> Vec<TestCase> {
     let mut cases = Vec::new();
+    let suite_types = suite_types(root, content);
     let mut cursor = root.walk();
     for node in root.named_children(&mut cursor) {
-        if node.kind() != "function_declaration" {
+        let kind = node.kind();
+        if kind != "function_declaration" && kind != "method_declaration" {
             continue;
         }
         let Some(name) = node.child_by_field_name("name") else {
@@ -30,8 +93,29 @@ pub(super) fn read(root: Node<'_>, content: &[u8]) -> Vec<TestCase> {
         if !is_test_name(&title) {
             continue;
         }
-        let Some(param) = testing_param(node, content) else {
-            continue;
+        // A testify suite method takes no arguments: its receiver is both the assertion object
+        // and the runner, so it plays the part of `t` and of an `assert.New(t)` variable.
+        let mut suites = Vec::new();
+        let (param, objects) = if kind == "method_declaration" {
+            let Some((receiver, type_name)) = receiver_of(node, content) else {
+                continue;
+            };
+            if !suite_types.contains(&type_name) || has_parameters(node) {
+                continue;
+            }
+            suites.push(type_name);
+            (
+                receiver.clone(),
+                vec![Object {
+                    name: receiver,
+                    suite: true,
+                }],
+            )
+        } else {
+            let Some(param) = testing_param(node, content) else {
+                continue;
+            };
+            (param, Vec::new())
         };
         let Some(body) = node.child_by_field_name("body") else {
             continue;
@@ -40,7 +124,7 @@ pub(super) fn read(root: Node<'_>, content: &[u8]) -> Vec<TestCase> {
         let (spec, spec_source) = choose_spec(None, doc, id_from_name(&title), None);
         let case = Case {
             title,
-            suites: Vec::new(),
+            suites,
             line: line_of(name),
             spec,
             spec_source,
@@ -48,7 +132,7 @@ pub(super) fn read(root: Node<'_>, content: &[u8]) -> Vec<TestCase> {
             hash_node: node,
         };
         // The function sits one level under the file, so its body is two.
-        emit(case, body, 2, &param, content, &mut cases);
+        emit(case, body, 2, &param, objects, content, &mut cases);
     }
     cases
 }
@@ -64,11 +148,23 @@ struct Case<'t> {
     hash_node: Node<'t>,
 }
 
+/// A name whose method calls may be assertions. A bound `assert.New(t)` object only has
+/// assertion methods, so any call counts; a suite receiver also has helpers, so only known
+/// assertion names count.
+#[derive(Clone)]
+struct Object {
+    name: String,
+    suite: bool,
+}
+
 /// What one pass over a test's own body finds.
 #[derive(Default)]
 struct Scan<'t> {
     matchers: Vec<String>,
     skipped: bool,
+    /// Variables holding a testify object (`is := assert.New(t)`) or a suite receiver, whose
+    /// method calls are assertions. Handed down to subtests, which close over them.
+    objects: Vec<Object>,
     /// `Run` calls in source order, with whether each sat inside a loop and how deep it sat.
     subtests: Vec<(Node<'t>, bool, usize)>,
 }
@@ -81,10 +177,14 @@ fn emit<'t>(
     body: Node<'t>,
     depth: usize,
     param: &str,
+    objects: Vec<Object>,
     content: &[u8],
     out: &mut Vec<TestCase>,
 ) {
-    let mut scan = Scan::default();
+    let mut scan = Scan {
+        objects,
+        ..Scan::default()
+    };
     walk(body, param, Flags::default(), depth, content, &mut scan);
     out.push(TestCase {
         title: case.title.clone(),
@@ -102,6 +202,7 @@ fn emit<'t>(
 
     let mut suites = case.suites;
     suites.push(case.title);
+    let objects = scan.objects;
     for (call, in_loop, call_depth) in scan.subtests {
         let Some((title, literal, func)) = run_parts(call, content) else {
             continue;
@@ -120,9 +221,22 @@ fn emit<'t>(
             each: !literal || in_loop,
             hash_node: call,
         };
-        let sub_param = func_param_name(func, content).unwrap_or_default();
+        // A suite's `s.Run("x", func() {...})` takes no parameter and keeps using the receiver.
+        let sub_param = match func_param_name(func, content) {
+            Some(name) => name,
+            None if has_parameters(func) => String::new(),
+            None => param.to_owned(),
+        };
         // call -> arguments -> function literal -> body.
-        emit(sub, sub_body, call_depth + 3, &sub_param, content, out);
+        emit(
+            sub,
+            sub_body,
+            call_depth + 3,
+            &sub_param,
+            objects.clone(),
+            content,
+            out,
+        );
     }
 }
 
@@ -158,6 +272,7 @@ fn walk<'t>(
         | "type_switch_statement"
         | "select_statement"
         | "func_literal" => flags.conditional = true,
+        "short_var_declaration" | "assignment_statement" => bind_object(node, content, scan),
         "call_expression" => {
             if is_run_call(node, param, content) {
                 scan.subtests.push((node, flags.in_loop, depth));
@@ -180,18 +295,161 @@ fn record_call(
     content: &[u8],
     scan: &mut Scan<'_>,
 ) {
+    // `s.Require().Equal(...)` and `s.T().Errorf(...)`: look through the accessor call.
+    if let Some(((recv, accessor), method)) = chained_parts(call, content)
+        && ASSERT_PACKAGES.contains(&recv.as_str())
+        && accessor == "New"
+    {
+        // `assert.New(t).Equal(...)`: the object is built and used in one expression.
+        if !NOT_ASSERTIONS.contains(&method.as_str()) {
+            scan.matchers.push(format!("{recv}.{method}"));
+        }
+        return;
+    }
+    if let Some(((recv, accessor), method)) = chained_parts(call, content)
+        && scan.objects.iter().any(|object| object.name == recv)
+    {
+        match accessor.as_str() {
+            "Require" | "Assert" if !NOT_ASSERTIONS.contains(&method.as_str()) => {
+                scan.matchers
+                    .push(format!("{}.{method}", accessor.to_lowercase()));
+            }
+            "T" => record_testing_method(&method, conditional, scan),
+            _ => {}
+        }
+        return;
+    }
     let Some((operand, method)) = selector_parts(call, content) else {
         return;
     };
     if operand == param {
-        if SKIPS.contains(&method.as_str()) {
-            scan.skipped |= !conditional;
-        } else if FAILURES.contains(&method.as_str()) {
-            scan.matchers.push(method);
+        record_testing_method(&method, conditional, scan);
+    }
+    // A suite receiver is also its own `t`, so a failure method has already counted above.
+    let counted_as_failure = operand == param && FAILURES.contains(&method.as_str());
+    if let Some(object) = scan.objects.iter().find(|object| object.name == operand) {
+        let counts = if object.suite {
+            SUITE_ASSERTIONS.contains(&method.as_str())
+        } else {
+            !NOT_ASSERTIONS.contains(&method.as_str())
+        };
+        if !counted_as_failure && counts {
+            scan.matchers.push(format!("{operand}.{method}"));
         }
-    } else if ASSERT_PACKAGES.contains(&operand.as_str()) {
+    } else if operand != param
+        && ASSERT_PACKAGES.contains(&operand.as_str())
+        && !NOT_ASSERTIONS.contains(&method.as_str())
+    {
+        // `assert.New(t)` only builds the object; calls on that object are the assertions.
         scan.matchers.push(format!("{operand}.{method}"));
     }
+}
+
+fn record_testing_method(method: &str, conditional: bool, scan: &mut Scan<'_>) {
+    if SKIPS.contains(&method) {
+        scan.skipped |= !conditional;
+    } else if FAILURES.contains(&method) {
+        scan.matchers.push(method.to_owned());
+    }
+}
+
+/// `recv.Accessor().method(...)` as `((recv, Accessor), method)`.
+fn chained_parts(call: Node<'_>, content: &[u8]) -> Option<((String, String), String)> {
+    let callee = call.child_by_field_name("function")?;
+    if callee.kind() != "selector_expression" {
+        return None;
+    }
+    let inner = callee.child_by_field_name("operand")?;
+    if inner.kind() != "call_expression" {
+        return None;
+    }
+    let method = node_text(callee.child_by_field_name("field")?, content);
+    Some((selector_parts(inner, content)?, method))
+}
+
+/// Records `is := assert.New(t)` and `is := require.New(t)`: later calls on `is` are assertions.
+fn bind_object(node: Node<'_>, content: &[u8], scan: &mut Scan<'_>) {
+    let (Some(left), Some(right)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("right"),
+    ) else {
+        return;
+    };
+    if left.named_child_count() != 1 || right.named_child_count() != 1 {
+        return;
+    }
+    let (Some(target), Some(value)) = (left.named_child(0), right.named_child(0)) else {
+        return;
+    };
+    if target.kind() != "identifier" || value.kind() != "call_expression" {
+        return;
+    }
+    let is_constructor = selector_parts(value, content)
+        .is_some_and(|(pkg, method)| ASSERT_PACKAGES.contains(&pkg.as_str()) && method == "New");
+    if is_constructor {
+        scan.objects.push(Object {
+            name: node_text(target, content),
+            suite: false,
+        });
+    }
+}
+
+/// Receiver name and type name of a method (`func (s *S) TestX()` gives `s` and `S`).
+fn receiver_of(method: Node<'_>, content: &[u8]) -> Option<(String, String)> {
+    let receiver = method.child_by_field_name("receiver")?;
+    let mut cursor = receiver.walk();
+    let declaration = receiver
+        .named_children(&mut cursor)
+        .find(|node| node.kind() == "parameter_declaration")?;
+    let name = node_text(declaration.child_by_field_name("name")?, content);
+    let ty = node_text(declaration.child_by_field_name("type")?, content);
+    Some((name, ty.trim_start_matches('*').to_owned()))
+}
+
+/// Whether a function or literal declares any parameter.
+fn has_parameters(function: Node<'_>) -> bool {
+    function
+        .child_by_field_name("parameters")
+        .is_some_and(|params| params.named_child_count() > 0)
+}
+
+/// Names of the struct types in the file that embed `suite.Suite`.
+fn suite_types(root: Node<'_>, content: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut cursor = root.walk();
+    for declaration in root.named_children(&mut cursor) {
+        if declaration.kind() != "type_declaration" {
+            continue;
+        }
+        let mut inner = declaration.walk();
+        for spec in declaration.named_children(&mut inner) {
+            let (Some(name), Some(ty)) = (
+                spec.child_by_field_name("name"),
+                spec.child_by_field_name("type"),
+            ) else {
+                continue;
+            };
+            if ty.kind() == "struct_type" && embeds_suite(ty, content) {
+                found.push(node_text(name, content));
+            }
+        }
+    }
+    found
+}
+
+fn embeds_suite(struct_type: Node<'_>, content: &[u8]) -> bool {
+    let mut cursor = struct_type.walk();
+    let lists: Vec<Node<'_>> = struct_type.named_children(&mut cursor).collect();
+    lists.into_iter().any(|list| {
+        let mut inner = list.walk();
+        let fields: Vec<Node<'_>> = list.named_children(&mut inner).collect();
+        fields.into_iter().any(|field| {
+            field.child_by_field_name("name").is_none()
+                && field.child_by_field_name("type").is_some_and(|ty| {
+                    node_text(ty, content).trim_start_matches('*') == "suite.Suite"
+                })
+        })
+    })
 }
 
 /// `operand.method(...)` split into its two names, when the callee is that simple.
@@ -538,5 +796,96 @@ mod tests {
         let before = read_go("package p\nfunc TestA(t *testing.T) { t.Fail() }\n");
         let after = read_go("package p\nfunc TestA(t *testing.T) { t.FailNow() }\n");
         assert_ne!(before[0].hash, after[0].hash);
+    }
+
+    #[test]
+    fn testify_suite_methods_are_tests_and_count_receiver_assertions() {
+        let cases = read_go(
+            "package p\n\
+             type S struct{ suite.Suite }\n\
+             type Plain struct{}\n\
+             func (s *S) TestSuiteOne() { s.Equal(1, 1)\n s.Require().NoError(err)\n s.T().Errorf(\"x\") }\n\
+             func (s *S) SetupTest() { s.Equal(1, 1) }\n\
+             func (p *Plain) TestNotASuite() { p.Equal(1, 1) }\n\
+             func TestRunSuite(t *testing.T) { suite.Run(t, new(S)) }\n",
+        );
+        assert_eq!(titles(&cases), ["TestSuiteOne", "TestRunSuite"]);
+        assert_eq!(cases[0].suites, ["S"]);
+        assert_eq!(cases[0].matchers, ["s.Equal", "require.NoError", "Errorf"]);
+        assert_eq!(cases[1].assertions, 0);
+    }
+
+    #[test]
+    fn suite_subtests_keep_using_the_receiver() {
+        let cases = read_go(
+            "package p\ntype S struct{ suite.Suite }\n\
+             func (s *S) TestMany() { s.Run(\"inner\", func() { s.Equal(1, 1) }) }\n",
+        );
+        assert_eq!(titles(&cases), ["TestMany", "inner"]);
+        assert_eq!(cases[0].assertions, 0);
+        assert_eq!(cases[1].matchers, ["s.Equal"]);
+    }
+
+    #[test]
+    fn calls_on_an_assert_new_object_count_and_the_constructor_does_not() {
+        let cases = read_go(
+            "package p\nfunc TestIs(t *testing.T) {\n\
+             \tis := assert.New(t)\n\tis.Equal(1, 1)\n\tis.Equal(2, 2)\n\
+             \tr := require.New(t)\n\tr.NoError(err)\n\
+             \tt.Run(\"sub\", func(t *testing.T) { is.True(ok) })\n}\n\
+             func TestEmptied(t *testing.T) {\n\tis := assert.New(t)\n\t_ = is\n}\n",
+        );
+        assert_eq!(cases[0].matchers, ["is.Equal", "is.Equal", "r.NoError"]);
+        assert_eq!(cases[1].matchers, ["is.True"]);
+        assert_eq!(cases[2].assertions, 0);
+    }
+
+    #[test]
+    fn inline_assert_new_calls_count_as_assertions() {
+        let cases = read_go(
+            "package p
+func TestInline(t *testing.T) {
+             	assert.New(t).Equal(1, 1)
+	require.New(t).NoError(err)
+}
+             func TestOnlyBuilt(t *testing.T) {
+	_ = assert.New(t)
+}
+",
+        );
+        assert_eq!(cases[0].matchers, ["assert.Equal", "require.NoError"]);
+        assert_eq!(cases[1].assertions, 0);
+    }
+
+    #[test]
+    fn suite_helper_calls_are_not_assertions() {
+        let cases = read_go(
+            "package p
+type S struct{ suite.Suite }
+             func (s *S) TestHollow() { s.prepare()
+ s.setup()
+ s.Cleanup(nil)
+ s.SetupSubTest()
+ s.Suite.T() }
+             func (s *S) TestReal() { s.prepare()
+ s.Equal(1, 1)
+ s.Len(x, 2) }
+",
+        );
+        assert_eq!(cases[0].assertions, 0);
+        assert_eq!(cases[1].matchers, ["s.Equal", "s.Len"]);
+    }
+
+    #[test]
+    fn any_method_on_an_assert_new_variable_still_counts() {
+        let cases = read_go(
+            "package p
+func TestIs(t *testing.T) {
+	is := assert.New(t)
+	is.Somethingcustom(1)
+}
+",
+        );
+        assert_eq!(cases[0].matchers, ["is.Somethingcustom"]);
     }
 }
