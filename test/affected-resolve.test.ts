@@ -39,6 +39,8 @@ describe('CI-02 package exports subpaths resolve instead of forcing all', () => 
       'src/core/a.test.ts': "import { readFileSync } from 'node:fs';\nimport { join } from 'path';\nimport { readFile } from 'fs/promises';\nimport { a } from './a';\nvoid [readFileSync, join, readFile, a];\n",
     });
     expect([out.all, out.tests]).toEqual([false, ['src/core/a.test.ts']]);
+    // The selection proof ties the test to the changed file by a real import edge, so the builtins were skipped, not mistaken for it.
+    expect(out.edges).toEqual([{ test: 'src/core/a.test.ts', kind: 'import', path: 'src/core/a.ts' }]);
   });
 });
 

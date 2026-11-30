@@ -27,6 +27,8 @@ describe('ARCH-04 an already-approved dependency name cannot arrive from a forei
   }, 60_000);
 
   it('ARCH-04 stays quiet when the PR itself adds the name to deps.allow with a local source', async () => {
+    // A foreign source for a name base already approved is the swap this rule catches; the PR adding the name itself is not.
+    expect((await messages(['local-lib'], ['local-lib'], { 'local-lib': 'github:evil/local-lib' })).join('\n')).toContain('local-lib');
     expect(await messages([], ['local-lib'], { 'local-lib': 'file:../local-lib' })).toEqual([]);
   }, 60_000);
 });

@@ -51,6 +51,9 @@ describe('SCAN-01 scan writes a stable proposals file with evidence and never re
     const fresh = [specDraft('NEW-1'), lockDraft('notes/**'), tierDraft('src/new/**'), journeyDraft('CUJ-TWO'), forbiddenDraft('fresh', ['src/p/**'], ['src/q/**'])];
     expect(scan(r, held).proposals).toEqual([]);
     expect(idsOf(scan(r, [...held, ...fresh])).sort()).toEqual(ids(fresh).sort());
+    // A name alone no longer counts as held: the same name over different boundaries is a changed rule and is offered again.
+    const renamedBoundary = forbiddenDraft('no-ui', ['src/x/**'], ['src/y/**']);
+    expect(idsOf(scan(r, [renamedBoundary]))).toEqual(ids([renamedBoundary]));
   });
 
   it('SCAN-01 inConfig compares architecture globs regardless of order', () => {

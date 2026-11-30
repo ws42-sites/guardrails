@@ -15,11 +15,15 @@ describe('JOURNEY-01 a drafted journey warns up front about what would keep JRN-
     expect(out.proposals[0].detail).toContain('add "tests/e2e/checkout.spec.ts" to journeys.e2eGlobs');
   });
 
-  it('JOURNEY-01 adds no warning for one tagged test in a file the globs already cover', () => {
+  it('JOURNEY-01 adds no warning for one tagged test in a file the globs already cover, and only the globs warning outside them', () => {
     const one = "import { test } from '@playwright/test';\ntest('CUJ-LOGIN signs in', async ({ page }) => { await page.goto('/login'); });\n";
     const out = e2eJourneys.run(ctxFor(repo({ 'e2e/login/login.spec.ts': one })));
     expect(out.proposals).toHaveLength(1);
     expect(out.proposals[0].detail).toBeUndefined();
+    // Outside the globs, one tagged test earns the globs warning and nothing about several tests.
+    const outside = e2eJourneys.run(ctxFor(repo({ 'tests/e2e/login.spec.ts': one })));
+    expect(outside.proposals[0].detail).toContain('add "tests/e2e/login.spec.ts" to journeys.e2eGlobs');
+    expect(outside.proposals[0].detail).not.toContain('carry');
   });
 });
 

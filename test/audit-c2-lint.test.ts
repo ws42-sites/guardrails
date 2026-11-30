@@ -34,8 +34,9 @@ describe('BAN-02 comments cannot exempt the clock and random bans', () => {
     expect(await lint({ 'src/core/a.test.ts': src })).toEqual(['src/core/a.test.ts:1 Real clock in a test', 'src/core/a.test.ts:2 Randomness in a test']);
   });
 
-  it('keeps the exemption when the fake clock is real code', async () => {
+  it('keeps the exemption when the fake clock is real code, and drops it when the call is only commented out', async () => {
     const src = "vi.useFakeTimers();\nit('CORE-01 a', () => { expect(Date.now()).toBeGreaterThan(-1) });\n";
     expect(await lint({ 'src/core/a.test.ts': src })).toEqual([]);
+    expect(await lint({ 'src/core/a.test.ts': src.replace('vi.use', '// vi.use') })).toEqual(['src/core/a.test.ts:2 Real clock in a test']);
   });
 });
