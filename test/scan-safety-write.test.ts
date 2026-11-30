@@ -26,8 +26,10 @@ describe('SCAN-01 scan writes a stable proposals file with evidence and never re
 
   it('SCAN-01 safeWrite refuses a path that climbs out or is not plain', () => {
     const r = repo();
-    for (const rel of ['../x', 'a/../../x', '/abs', `a${ch(92)}b`, '', './a', 'a//b']) expect(() => safeWrite(r.dir, rel, 'x')).toThrow(/refusing to write/);
-    expect(existsSync(join(r.dir, '..', 'x'))).toBe(false);
+    // A name unique to this repo, so a stray file elsewhere in the temp folder can't fake an escape.
+    const escapee = `escape-${r.dir.split(/[\\/]/).pop()}`;
+    for (const rel of [`../${escapee}`, `a/../../${escapee}`, '/abs', `a${ch(92)}b`, '', './a', 'a//b']) expect(() => safeWrite(r.dir, rel, 'x')).toThrow(/refusing to write/);
+    expect(existsSync(join(r.dir, '..', escapee))).toBe(false);
   });
 
   it('SCAN-01 safeWrite refuses a symlinked or junction parent folder and writes nothing through it', () => {

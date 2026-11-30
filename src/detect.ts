@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { git, globToRegex, isSkippedPath, listFiles } from './util.js';
+import { dirname, join } from 'node:path';
+import { git, globToRegex, isAlwaysSkipped, isSkippedPath, listFiles } from './util.js';
 
 export type Stack = 'node' | 'python' | 'go' | 'rust';
 export type JsRunner = 'vitest' | 'jest' | 'mocha' | 'node' | null;
@@ -202,7 +202,7 @@ export function detect(cwd: string, files: string[] = listFiles(cwd)): Detection
   const pyFile =
     ['pyproject.toml', 'setup.py', 'setup.cfg', 'Pipfile'].find(has) ??
     files.find((f) => !f.includes('/') && /^requirements.*\.txt$/.test(f)) ??
-    files.find((f) => f.endsWith('.py') && !isSkippedPath(f));
+    files.find((f) => f.endsWith('.py') && !isAlwaysSkipped(f));
   if (pyFile) {
     stacks.push('python');
     stackEv.push(pyFile);
@@ -269,4 +269,50 @@ export function detect(cwd: string, files: string[] = listFiles(cwd)): Detection
     unreadLanguages: stacks.flatMap((s) => UNREAD[s] ?? []),
     evidence,
   };
+}
+
+export type PackageManager = 'npm' | 'pnpm' | 'yarn' | 'bun';
+export interface PackageManagerInfo {
+  name: PackageManager;
+  /** Whether a lockfile for it exists: a frozen install and the setup-node cache both need one. */
+  lockfile: boolean;
+  /** Yarn 2+ (Berry), which uses --immutable instead of --frozen-lockfile. */
+  berry: boolean;
+}
+
+const LOCKFILES: [PackageManager, string[]][] = [
+  ['pnpm', ['pnpm-lock.yaml']],
+  ['yarn', ['yarn.lock']],
+  ['bun', ['bun.lockb', 'bun.lock']],
+  ['npm', ['package-lock.json', 'npm-shrinkwrap.json']],
+];
+
+/** Which package manager the repo uses: the packageManager field wins, then a lockfile, else npm with no lockfile. Reads text only. */
+export function detectPackageManager(cwd: string): PackageManagerInfo {
+  const field = /^(npm|pnpm|yarn|bun)@(\d+)/.exec(String(readJson(cwd, 'package.json')?.packageManager ?? ''));
+  const hasLock = (name: PackageManager) => (LOCKFILES.find(([n]) => n === name)?.[1] ?? []).some((f) => existsSync(join(cwd, f)));
+  const name = (field?.[1] as PackageManager | undefined) ?? LOCKFILES.find(([, files]) => files.some((f) => existsSync(join(cwd, f))))?.[0] ?? 'npm';
+  const berry = name === 'yarn' && (field ? Number(field[2]) >= 2 : existsSync(join(cwd, '.yarnrc.yml')));
+  return { name, lockfile: hasLock(name), berry };
+}
+
+/** The command that installs the repo's declared dependencies. */
+export const installCommand = (pm: PackageManager): string => `${pm} install`;
+/** The command that adds the guardrails package as an exact devDependency. */
+export const addCommand = (pm: PackageManager): string => ({ npm: 'npm install -D -E', pnpm: 'pnpm add -D -E', yarn: 'yarn add -D -E', bun: 'bun add -d -E' })[pm] + ' @ws42ca/guardrails';
+
+/** Whether the guardrails package is usable from this repo: present in a node_modules at or above cwd (a monorepo hoists to the root), or this is the package's own repo. Yarn PnP has no node_modules, which the hook and CI commands need, so it never counts as installed. */
+export function guardrailsInstalled(cwd: string): boolean {
+  if (readJson(cwd, 'package.json')?.name === '@ws42ca/guardrails') return true;
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, 'node_modules', '@ws42ca', 'guardrails', 'package.json'))) return true;
+    if (dirname(dir) === dir) break;
+  }
+  return false;
+}
+
+/** Whether package.json already lists the package in any dependency section. */
+export function guardrailsDeclared(cwd: string): boolean {
+  const pkg = readJson(cwd, 'package.json');
+  return !!pkg && ['dependencies', 'devDependencies', 'optionalDependencies'].some((k) => '@ws42ca/guardrails' in asRecord(pkg[k]));
 }

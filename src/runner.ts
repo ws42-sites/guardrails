@@ -3,7 +3,8 @@ import { loadConfig, ConfigError } from './config.js';
 import { readBaseline, key } from './baseline.js';
 import { RULES, ruleInfo } from './rules.js';
 import type { CheckContext, Finding, JourneyRow, Metric, Mode, Report, Violation } from './types.js';
-import { listFiles, violation } from './util.js';
+import { configFromSources } from './config-md.js';
+import { listFiles, mergeBase, showAt, violation } from './util.js';
 import { checkDocs } from './checks/docs.js';
 import { checkSetup } from './checks/setup.js';
 import { checkTests } from './checks/tests.js';
@@ -54,6 +55,34 @@ export function effectiveMode(rule: string, overrides: Record<string, Mode>, cap
   return cap && RANK[cap] < RANK[m] ? cap : m;
 }
 
+/** Rules whose whole job is to catch a PR loosening the checks, so the PR's own config cannot soften them. */
+const WEAKENING_GUARDS = ['TEST-7', 'TEST-10', 'BASE-1', 'CFG-1', 'CFG-2', 'FLAG-1', 'JRN-3'];
+
+/**
+ * In diff mode, the mode each guard had on the base branch wherever it was stricter than head's.
+ * Without this, one `rules: { "TEST-7": "off" }` edit switches off the check that would report that edit.
+ * A code owner's config-approved label lifts the floor.
+ */
+export function guardFloor(ctx: CheckContext): Record<string, Mode> {
+  if (!ctx.base) return {};
+  const md = showAt(ctx.cwd, mergeBase(ctx.cwd, ctx.base), 'guardrails.md');
+  const json = showAt(ctx.cwd, mergeBase(ctx.cwd, ctx.base), 'guardrails.config.json');
+  if (md === null && json === null) return {};
+  try {
+    const before = configFromSources(md, json);
+    // Base config's label name only: a PR must not rename the label to one already on it.
+    if (ctx.labels.includes(before.labels.configApproved)) return {};
+    const floor: Record<string, Mode> = {};
+    for (const rule of WEAKENING_GUARDS) {
+      const was = effectiveMode(rule, before.rules);
+      if (RANK[was] > RANK[effectiveMode(rule, ctx.config.rules)]) floor[rule] = was;
+    }
+    return floor;
+  } catch {
+    return {};
+  }
+}
+
 export async function collect(opts: RunOptions): Promise<{ ctx: CheckContext; violations: Violation[]; metrics: Metric[]; journeys?: JourneyRow[] }> {
   const config = loadConfig(opts.cwd);
   const ctx: CheckContext = {
@@ -101,10 +130,11 @@ export async function run(opts: RunOptions): Promise<Report> {
   }
   const baseline = readBaseline(ctx.cwd, ctx.config.baselineFile);
   const known = new Set(baseline.entries.map(key));
+  const modes = { ...ctx.config.rules, ...guardFloor(ctx) };
   const seen = new Set<string>();
   const findings: Finding[] = [];
   for (const v of violations) {
-    const mode = effectiveMode(v.rule, ctx.config.rules, v.maxMode);
+    const mode = effectiveMode(v.rule, modes, v.maxMode);
     if (mode === 'off') continue;
     const k = key(v);
     seen.add(k);

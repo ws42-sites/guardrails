@@ -1,9 +1,10 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname } from 'node:path';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
 import type { Finding } from './types.js';
 import type { GuardrailsConfig } from './config.js';
+import { joinInside } from './safe-path.js';
 
 const failureSchema = z.object({ rule: z.string().min(1), file: z.string(), agent: z.string(), message: z.string(), at: z.string().datetime({ offset: true }) }).strict();
 export type Failure = z.infer<typeof failureSchema>;
@@ -17,7 +18,7 @@ export function appendFailures(cwd: string, config: GuardrailsConfig, report: { 
   const cliAgent = parseArgs({ strict: false, allowPositionals: true, options: { 'agent-name': { type: 'string' } } }).values['agent-name'];
   const entries = tagFailures(report, agent ?? (typeof cliAgent === 'string' ? cliAgent : undefined));
   if (!entries.length) return;
-  const file = resolve(cwd, config.feedback.logFile);
+  const file = joinInside(cwd, config.feedback.logFile);
   mkdirSync(dirname(file), { recursive: true });
   appendFileSync(file, entries.map((e) => JSON.stringify(e)).join('\n') + '\n');
 }

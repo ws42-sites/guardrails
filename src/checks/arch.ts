@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { CheckContext, CheckOutput, Metric, Violation } from '../types.js';
 import {
   globToRegex, isHelperFile, isProductFile, isTestFile, listFiles, matchesAny, mergeBase, readText, showAt, SOURCE_EXT, violation,
@@ -109,19 +110,44 @@ function scanSources(ctx: CheckContext, files: string[]): Violation[] {
   return v;
 }
 
-const NON_REGISTRY_SPEC = /^(file:|link:|workspace:|portal:|git\+|git:|github:|https?:\/\/|[\w.-]+\/[\w.-]+(#.*)?$)/;
+const NON_REGISTRY_SPEC = /^(file:|link:|workspace:|portal:|git\+|git:|github:|gitlab:|bitbucket:|gist:|ssh:\/\/|git@[^\s:]+:|https?:\/\/|~\/|\/|[\w.-]+\/[\w.-]+(#.*)?$)/;
+// An npm alias ("npm:other@1") swaps in a different package under the same name.
+const FOREIGN_SPEC = (spec: string): boolean => NON_REGISTRY_SPEC.test(spec) || spec.startsWith('npm:');
+const DEP_SECTIONS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const;
+const LIFECYCLE = /^(?:pre|post)?(?:install|prepare|pack|publish)$/;
 
-/** ARCH-4: dependencies added vs base that are not in deps.allow. */
+type Json = Record<string, unknown>;
+const parsePkg = (s: string | null): Json => {
+  try {
+    return s ? (JSON.parse(s) as Json) : {};
+  } catch {
+    return {};
+  }
+};
+
+/** Every spec string in package.json that decides what gets installed or run, keyed by where it lives. */
+function specMap(p: Json): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const sec of DEP_SECTIONS) for (const [n, v] of Object.entries((p[sec] ?? {}) as Json)) out.set(`${sec}:${n}`, String(v));
+  const walk = (prefix: string, o: unknown): void => {
+    if (typeof o === 'string') out.set(prefix, o);
+    else if (o && typeof o === 'object') for (const [k, v] of Object.entries(o)) walk(`${prefix}>${k}`, v);
+  };
+  for (const sec of ['overrides', 'resolutions']) walk(sec, p[sec]);
+  walk('pnpm.overrides', (p.pnpm as Json | undefined)?.overrides);
+  for (const [n, v] of Object.entries((p.scripts ?? {}) as Json)) if (LIFECYCLE.test(n)) out.set(`scripts:${n}`, String(v));
+  return out;
+}
+
+/** ARCH-4: dependencies added vs base that are not in deps.allow, plus source swaps, overrides and install scripts. */
 function newDeps(ctx: CheckContext): { v: Violation[]; added: string[]; check: string[] } {
   if (!ctx.base || !existsSync(join(ctx.cwd, 'package.json'))) return { v: [], added: [], check: [] };
   const old = showAt(ctx.cwd, mergeBase(ctx.cwd, ctx.base), 'package.json');
-  const names = (s: string | null): Set<string> => {
-    if (!s) return new Set();
-    const p = JSON.parse(s);
-    return new Set([...Object.keys(p.dependencies ?? {}), ...Object.keys(p.devDependencies ?? {}), ...Object.keys(p.optionalDependencies ?? {})]);
-  };
-  const before = names(old);
-  const added = [...names(readText(ctx.cwd, 'package.json'))].filter((d) => !before.has(d));
+  // Peers count: npm 7+ installs them automatically.
+  const names = (p: Json): Set<string> => new Set(DEP_SECTIONS.flatMap((sec) => Object.keys((p[sec] ?? {}) as Json)));
+  const before = names(parsePkg(old));
+  const cur = JSON.parse(readText(ctx.cwd, 'package.json')) as Json;
+  const added = [...names(cur)].filter((d) => !before.has(d));
   const allowBefore = (() => {
     try {
       return (JSON.parse(showAt(ctx.cwd, mergeBase(ctx.cwd, ctx.base), 'guardrails.config.json') ?? '{}').deps?.allow ?? []) as string[];
@@ -133,15 +159,30 @@ function newDeps(ctx: CheckContext): { v: Violation[]; added: string[]; check: s
   const v = added
     .filter((d) => !ctx.config.deps.allow.includes(d))
     .map((d) => violation('ARCH-4', 'package.json', `adds dependency "${d}" (not in deps.allow). A code owner must add it to deps.allow (CODEOWNER-protected config).`, `dep:${d}`));
+  // Same name, different source: an installed name must not be repointed at a git URL, local path or alias.
+  const was = specMap(parsePkg(old));
+  // A name the base already installed, in any section, is a surprise when its source changes. A newly added name is the
+  // owner's call via deps.allow (a name that is not allowed is reported above), but approving a name approves a registry
+  // package: a git, URL or alias source for it is still flagged unless the same PR adds the name to deps.allow.
+  // A local path (file:, link:, workspace:, portal:) ships inside the PR, so reviewers can see it.
+  const LOCAL = /^(?:file:|link:|workspace:|portal:)/;
+  const isDepKey = (k: string): boolean => DEP_SECTIONS.some((sec) => k.startsWith(`${sec}:`));
+  const nameOf = (k: string): string => k.slice(k.indexOf(':') + 1);
+  for (const [key, spec] of specMap(cur)) {
+    if (was.get(key) === spec) continue;
+    if (key.startsWith('scripts:'))
+      v.push(violation('ARCH-4', 'package.json', `adds or changes the "${key.slice(8)}" lifecycle script, which runs on every install. A code owner must review it.`, `spec:${key}`));
+    else if (FOREIGN_SPEC(spec) && (!isDepKey(key) || before.has(nameOf(key)) || (!LOCAL.test(spec) && ctx.config.deps.allow.includes(nameOf(key)) && !allowAdded.includes(nameOf(key)))))
+      v.push(violation('ARCH-4', 'package.json', `points ${key.replace(':', ' ')} at "${spec}", a source other than the npm registry. A code owner must review it.`, `spec:${key}`));
+  }
   // Local and git specs (file:, link:, workspace:, git URLs) never resolve from npm, so the registry check doesn't apply.
-  const cur = JSON.parse(readText(ctx.cwd, 'package.json'));
-  const spec = (d: string): string => String(cur.dependencies?.[d] ?? cur.devDependencies?.[d] ?? cur.optionalDependencies?.[d] ?? '');
+  const spec = (d: string): string => String(DEP_SECTIONS.map((sec) => (cur[sec] as Json | undefined)?.[d]).find((x) => x !== undefined) ?? '');
   const fromNpm = (d: string) => !NON_REGISTRY_SPEC.test(spec(d));
   return { v, added, check: [...new Set([...added, ...allowAdded])].filter(fromNpm) };
 }
 
 /** ARCH-3: modules unreachable from production entries, via knip --production. */
-function knipUnused(ctx: CheckContext, files: string[]): { v: Violation[]; error?: string } {
+async function knipUnused(ctx: CheckContext, files: string[]): Promise<{ v: Violation[]; error?: string }> {
   const cfg = ctx.config;
   if (!cfg.architecture.entries.length) return { v: [] };
   // No package.json or no file under an entry glob means knip has nothing to follow; spawning it would only report a crash.
@@ -150,11 +191,14 @@ function knipUnused(ctx: CheckContext, files: string[]): { v: Violation[]; error
   const tmp = mkdtempSync(join(tmpdir(), 'guardrails-knip-'));
   const conf = join(tmp, 'knip.json');
   const project = cfg.sourceRoots.map((r) => (r.includes('*') ? `${r}!` : `${r.replace(/\/$/, '')}/**/*.{ts,tsx,js,jsx,mjs}!`));
-  // CI workflows are not production entries, and knip's YAML loader rejects some files GitHub accepts.
-  writeFileSync(conf, JSON.stringify({ entry: cfg.architecture.entries.map((e) => `${e}!`), project, ignore: [...cfg.tests.globs, ...cfg.tests.helperGlobs, ...cfg.fixtures.globs], 'github-actions': false }));
   try {
     let dir = dirname(require.resolve('knip'));
     while (!existsSync(join(dir, 'bin', 'knip.js')) && dirname(dir) !== dir) dir = dirname(dir);
+    // Knip's plugins auto-enable from package.json and then execute the repo's own tool configs (vitest.config.js,
+    // eslint.config.mjs...). Repo content is untrusted, so every plugin is switched off; entries come from our config only.
+    const { Plugins } = (await import(pathToFileURL(join(dir, 'dist', 'plugins', 'index.js')).href)) as { Plugins: Record<string, unknown> };
+    const plugins = Object.fromEntries(Object.keys(Plugins).map((n) => [n, false]));
+    writeFileSync(conf, JSON.stringify({ ...plugins, entry: cfg.architecture.entries.map((e) => `${e}!`), project, ignore: [...cfg.tests.globs, ...cfg.tests.helperGlobs, ...cfg.fixtures.globs] }));
     const bin = join(dir, 'bin', 'knip.js');
     const out = execFileSync(process.execPath, [bin, '--config', conf, '--production', '--include', 'files', '--reporter', 'json', '--no-exit-code', '--no-progress'], {
       cwd: ctx.cwd, encoding: 'utf8', maxBuffer: 64 << 20, stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000,
@@ -182,7 +226,7 @@ export async function checkArch(ctx: CheckContext, files = listFiles(ctx.cwd)): 
   violations.push(...reg.v);
   metrics.push(...reg.metrics);
   if (ctx.options.knip) {
-    const k = knipUnused(ctx, files);
+    const k = await knipUnused(ctx, files);
     violations.push(...k.v);
     if (k.error) metrics.push({ name: 'knip', value: 'error', detail: k.error });
   }

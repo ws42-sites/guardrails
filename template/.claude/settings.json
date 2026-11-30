@@ -5,11 +5,11 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
         "hooks": [
           {
             "type": "command",
-            "command": "npx --no-install guardrails hook-guard --agent claude",
+            "command": "node -e 'const{spawnSync}=require(\"child_process\"),path=require(\"path\");let m;try{m=require.resolve(\"@ws42ca/guardrails\",{paths:[process.env.CLAUDE_PROJECT_DIR||process.cwd()]})}catch{console.error(\"guardrails: @ws42ca/guardrails is not installed, so tool use is blocked. Run your install command.\");process.exit(2)}const r=spawnSync(process.execPath,[path.join(path.dirname(m),\"cli.js\"),\"hook-guard\",\"--agent\",\"claude\"],{stdio:\"inherit\"});process.exit(r.status===0?0:2)'",
             "timeout": 10
           }
         ]

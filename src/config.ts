@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { configFromSources } from './config-md.js';
 import { LANGUAGE_NAMES, isLanguageName } from './languages.js';
 import { RULE_IDS } from './rules.js';
+import { REPO_PATH_MESSAGE, isRepoRelativePath } from './safe-path.js';
 
 function lazySchema<T extends z.ZodTypeAny>(build: () => T): T {
   let schema: T | undefined;
@@ -31,8 +32,18 @@ function lazySchema<T extends z.ZodTypeAny>(build: () => T): T {
   });
 }
 
+const DEFAULT_LOCK_PATHS = ['guardrails.config.json', 'guardrails.md', '.guardrails/**', '.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS', '.github/workflows/**', '.claude/settings.json', '.gemini/settings.json', '.agents/hooks.json', '.codex/hooks.json', '.codex/config.toml', '.gitleaks.toml', '.gitleaksignore'];
+
+/**
+ * Files that switch the guard off or replace its code: local agent settings and env overrides, MCP
+ * servers, the installed hook, git hooks. The agent hook locks these even when a config lists its own lock.paths.
+ */
+export const LOCK_FLOOR_PATHS = ['.claude/settings.local.json', '.claude/hooks/**', '.gemini/.env', '.mcp.json', '.codex/**', '.git/hooks/**', '.git/config', 'node_modules/@ws42ca/guardrails/**', 'node_modules/.bin/guardrails', 'node_modules/.bin/guardrails.*'];
+
 function buildSchemas() {
   const globs = z.array(z.string().min(1));
+// A file setting must stay inside the repo: a cloned config must not aim a write at ../ or an absolute path.
+const repoPath = z.string().min(1).refine(isRepoRelativePath, REPO_PATH_MESSAGE);
 const tier = z.enum(['T1', 'T2', 'T3']);
 const mode = z.enum(['block', 'warn', 'off']);
 
@@ -174,16 +185,16 @@ const configSchema = z
       .default({}),
     holdout: z
       .object({
-        path: z.string().optional(),
+        path: repoPath.optional(),
         specs: z.array(z.string()).default([]),
-        target: z.string().default('test/holdout'),
+        target: repoPath.default('test/holdout'),
       })
       .strict()
       .optional(),
     lock: z
       .object({
         specTests: z.boolean().default(true),
-        paths: globs.default(['guardrails.config.json', 'guardrails.md', '.guardrails/**', '.github/CODEOWNERS', '.github/workflows/**', '.claude/settings.json', '.gemini/settings.json', '.agents/hooks.json', '.codex/hooks.json', '.codex/config.toml', '.gitleaks.toml', '.gitleaksignore']),
+        paths: globs.default([...DEFAULT_LOCK_PATHS, ...LOCK_FLOOR_PATHS]),
       })
       .strict()
       .default({}),
@@ -193,8 +204,8 @@ const configSchema = z
         /** Playwright (or other e2e) test files; excluded from unit-test rules. JRN-1. */
         e2eGlobs: globs.default(['e2e/**/*.spec.ts', 'e2e/**/*.test.ts']),
         /** Optional Playwright JSON reporter output, for pass/fail in the coverage matrix. */
-        resultsFile: z.string().optional(),
-          dataFile: z.string().default('.guardrails/client-data.json'),
+        resultsFile: repoPath.optional(),
+          dataFile: repoPath.default('.guardrails/client-data.json'),
         /** Files whose routes count as new routes/endpoints (JRN-4). */
         routeGlobs: globs.default(['src/pages/**', 'app/**/page.{ts,tsx,js,jsx}', 'pages/**', 'functions/**']),
         draft: z
@@ -203,7 +214,7 @@ const configSchema = z
           .default({}),
         /** JRN-5 visual diff of per-step screenshots against mocks (VIS-1 v2). Stub; off by default. */
         visual: z
-          .object({ enabled: z.boolean().default(false), mocksDir: z.string().default('design/mocks'), maxDiffRatio: z.number().min(0).max(1).default(0.01) })
+          .object({ enabled: z.boolean().default(false), mocksDir: repoPath.default('design/mocks'), maxDiffRatio: z.number().min(0).max(1).default(0.01) })
           .strict()
           .default({}),
         trustedProducers: z.array(cujString).default([]),
@@ -214,7 +225,7 @@ const configSchema = z
     fixtures: z
       .object({
         globs: globs.default(['**/fixtures/**', '**/__fixtures__/**']),
-        publicDir: z.string().default('public'),
+        publicDir: repoPath.default('public'),
         devOnly: globs.default([]),
       })
       .strict()
@@ -259,9 +270,9 @@ const configSchema = z
         disguise: globs.default(['**/NOTES*', '**/TODO*', '**/*-plan.*', '**/*_plan.*']),
         ignore: globs.default(['public/**', 'node_modules/**', 'dist/**', '**/LICENSE*', '**/CHANGELOG.md']),
         maxLines: z.record(z.number().int().positive()).default({ default: 250, 'AGENTS.md': 150 }),
-        agentFile: z.string().default('AGENTS.md'),
+        agentFile: repoPath.default('AGENTS.md'),
         pointerFiles: z
-          .array(z.string())
+          .array(repoPath)
           .default(['GEMINI.md', 'CLAUDE.md', '.cursorrules', '.windsurfrules', '.github/copilot-instructions.md']),
         requiredLinks: z.record(z.array(z.string())).default({}),
       })
@@ -271,9 +282,9 @@ const configSchema = z
       .object({
         /** RUN-1..4. Off until a repo adopts the standard ("guardrails init runbook" turns it on). */
         enabled: z.boolean().default(false),
-        file: z.string().default('RUNBOOK.md'),
+        file: repoPath.default('RUNBOOK.md'),
         maxLines: z.number().int().positive().default(150),
-        packageJson: z.string().default('package.json'),
+        packageJson: repoPath.default('package.json'),
         /** Standard scripts that genuinely do not apply, with the reason (RUN-2). */
         na: z.record(z.enum(['deploy', 'deploy:preview', 'rollback', 'smoke', 'secrets:check']), z.string().min(10)).default({}),
         workflows: globs.default(['.github/workflows/*.yml', '.github/workflows/*.yaml']),
@@ -301,7 +312,7 @@ const configSchema = z
         /** SUITE-1..6 (guardrails check-tests). Off until a repo commits a baseline. */
         enabled: z.boolean().default(false),
         maxLines: z.number().int().positive().default(300),
-        baselineFile: z.string().default('.guardrails/test-suite-baseline.json'),
+        baselineFile: repoPath.default('.guardrails/test-suite-baseline.json'),
         /** Paths that are neither tests nor product for the audit (generated code, fixtures). */
         exclude: globs.default([]),
       })
@@ -326,7 +337,7 @@ const configSchema = z
     provenance: z
       .object({
         enabled: z.boolean().default(false),
-        out: z.string().min(1).default('guardrails-provenance.json'),
+        out: repoPath.default('guardrails-provenance.json'),
         overrideLabelPrefix: z.string().min(1).default('guardrails:'),
       })
       .strict()
@@ -334,7 +345,7 @@ const configSchema = z
     evaluation: z
       .object({
         enabled: z.boolean().default(false),
-        ledgerFile: z.string().min(1).default('.guardrails/ledger.jsonl'),
+        ledgerFile: repoPath.default('.guardrails/ledger.jsonl'),
         escapedLabel: z.string().min(1).default('guardrails:escaped-bug'),
         windowDays: z.number().int().positive().default(7),
         minFalseEscalations: z.number().int().positive().default(3),
@@ -344,7 +355,7 @@ const configSchema = z
     feedback: z
       .object({
         enabled: z.boolean().default(false),
-        logFile: z.string().min(1).default('guardrails-failures.jsonl'),
+        logFile: repoPath.default('guardrails-failures.jsonl'),
         minRepeats: z.number().int().positive().default(3),
       })
       .strict()
@@ -364,8 +375,8 @@ const configSchema = z
         for (const id of Object.keys(rules))
           if (!RULE_IDS.includes(id)) ctx.addIssue({ code: 'custom', message: `unknown rule id ${id}` });
       }),
-    baselineFile: z.string().default('.guardrails/baseline.json'),
-    flagsFile: z.string().default('.guardrails/flags.json'),
+    baselineFile: repoPath.default('.guardrails/baseline.json'),
+    flagsFile: repoPath.default('.guardrails/flags.json'),
     coverage: z
       .object({
         /** CHECK-1: languages the code rules cannot read, accepted by a code owner. Names as CHECK-1 prints them, any case. */

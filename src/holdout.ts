@@ -5,6 +5,8 @@ import type { GuardrailsConfig } from './config.js';
 import type { Violation } from './types.js';
 import { globToRegex, violation } from './util.js';
 import { runCommand } from './checks/run.js';
+import { batchArgs, quoteArg, unsafeArg } from './checks/exec.js';
+import { joinInside } from './safe-path.js';
 
 function walk(dir: string, root = dir): string[] {
   const out: string[] = [];
@@ -29,30 +31,36 @@ export function runHoldout(cwd: string, cfg: GuardrailsConfig, dir: string): { v
   const isTest = (f: string) => cfg.tests.globs.some((g) => globToRegex(g).test(f) || globToRegex(g).test(`x/${f}`));
   const files = walk(src);
   const tests = files.filter(isTest);
-  const target = join(cwd, h.target);
+  const target = joinInside(cwd, h.target);
   rmSync(target, { recursive: true, force: true });
   for (const f of files) {
     mkdirSync(dirname(join(target, f)), { recursive: true });
     cpSync(join(src, f), join(target, f));
   }
   const tmp = mkdtempSync(join(tmpdir(), 'guardrails-holdout-'));
-  const out = join(tmp, 'r.json');
   const v: Violation[] = [];
   try {
-    const rel = tests.map((f) => `${h.target}/${f}`);
-    if (!rel.length) return { violations: [violation('HOLD-1', '(holdout)', 'no holdout tests found.', 'empty')], ran: 0 };
-    const r = runCommand(`${cfg.tests.command} --reporter=json --outputFile=${JSON.stringify(out)} ${rel.map((f) => JSON.stringify(f)).join(' ')}`, cwd, { GUARDRAILS_CLOCK_SHIFT_YEARS: '' });
-    if (!existsSync(out)) return { violations: [violation('HOLD-1', '(holdout)', `holdout run produced no report (exit ${r.code}).`, 'noreport')], ran: 0 };
-    const j = JSON.parse(readFileSync(out, 'utf8')) as { testResults?: { assertionResults?: { title: string; fullName?: string; status: string }[] }[] };
+    // File names come from the holdout checkout, so they are quoted for the shell, never spliced in raw.
+    const named = tests.map((f) => `${h.target}/${f}`);
+    for (const f of named.filter((x) => unsafeArg(x))) v.push(violation('HOLD-1', '(holdout)', `a holdout test name cannot be passed to the test command safely: ${JSON.stringify(f).slice(0, 80)}. Rename it.`, `unsafe:${f}`));
+    const rel = named.filter((x) => !unsafeArg(x));
+    if (!rel.length) return { violations: [...v, violation('HOLD-1', '(holdout)', 'no holdout tests found.', 'empty')], ran: 0 };
     let ran = 0;
-    for (const res of j.testResults ?? [])
-      for (const a of res.assertionResults ?? []) {
-        ran++;
-        const name = (a.fullName ?? a.title).trim();
-        if (a.status !== 'passed' && a.status !== 'skipped' && a.status !== 'pending')
-          v.push(violation('HOLD-1', '(holdout)', `hidden test failed: "${name}". Re-read the spec; the hidden tests check the behaviour, not your tests.`, `fail:${name}`));
-      }
-    if (j.testResults?.length === 0 || ran === 0) v.push(violation('HOLD-1', '(holdout)', 'no holdout tests ran.', 'none'));
+    let n = 0;
+    for (const batch of batchArgs(rel)) {
+      const out = join(tmp, `r${n++}.json`);
+      const r = runCommand(`${cfg.tests.command} --reporter=json --outputFile=${quoteArg(out)} ${batch.map((f) => quoteArg(f)).join(' ')}`, cwd, { GUARDRAILS_CLOCK_SHIFT_YEARS: '' });
+      if (!existsSync(out)) return { violations: [...v, violation('HOLD-1', '(holdout)', `holdout run produced no report (exit ${r.code}).`, 'noreport')], ran: 0 };
+      const j = JSON.parse(readFileSync(out, 'utf8')) as { testResults?: { assertionResults?: { title: string; fullName?: string; status: string }[] }[] };
+      for (const res of j.testResults ?? [])
+        for (const a of res.assertionResults ?? []) {
+          ran++;
+          const name = (a.fullName ?? a.title).trim();
+          if (a.status !== 'passed' && a.status !== 'skipped' && a.status !== 'pending')
+            v.push(violation('HOLD-1', '(holdout)', `hidden test failed: "${name}". Re-read the spec; the hidden tests check the behaviour, not your tests.`, `fail:${name}`));
+        }
+    }
+    if (ran === 0) v.push(violation('HOLD-1', '(holdout)', 'no holdout tests ran.', 'none'));
     return { violations: v, ran };
   } finally {
     rmSync(tmp, { recursive: true, force: true });

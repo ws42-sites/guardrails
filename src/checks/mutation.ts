@@ -1,8 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CheckContext, CheckOutput, Violation } from '../types.js';
-import { diffAgainst, isProductFile, listFiles, matchesAny, tierOf, violation } from '../util.js';
+import { diffAgainst, isProductFile, listFiles, matchesAny, readText, tierOf, violation } from '../util.js';
 import { runCommand } from './run.js';
+
+const STRYKER_DISABLE = /(?:\/\/|\/\*)\s*Stryker\s+disable\b/i;
 
 interface StrykerMutant { status: string; mutatorName?: string; replacement?: string; location?: { start: { line: number } } }
 interface StrykerFile { mutants: StrykerMutant[] }
@@ -15,6 +17,9 @@ export function mutationTargets(ctx: CheckContext): string[] {
   return pool.filter((f) => isProductFile(cfg, f) && cfg.mutation.tiers.includes(tierOf(cfg, f)) && existsSync(join(ctx.cwd, f)) && !matchesAny(f, cfg.mutation.exclude) && (!only || matchesAny(f, only)));
 }
 
+/** Stryker's mutate entries are minimatch globs; a real file name like src/app/[id]/page.tsx must match itself, not a character class. */
+const escapeGlob = (f: string): string => f.replace(/[[*?{}]/g, (c) => `[${c}]`);
+
 /** The Stryker config guardrails generates. Mutators are pinned by the exact Stryker version plus excludedMutations. */
 export function strykerConfig(ctx: CheckContext, mutate: string[], cacheDir: string): Record<string, unknown> {
   const m = ctx.config.mutation;
@@ -24,7 +29,7 @@ export function strykerConfig(ctx: CheckContext, mutate: string[], cacheDir: str
     $schema: './node_modules/@stryker-mutator/core/schema/stryker-schema.json',
     testRunner: 'vitest',
     plugins: ['@stryker-mutator/vitest-runner'],
-    mutate,
+    mutate: mutate.map(escapeGlob),
     mutator: { excludedMutations: m.excludedMutations },
     reporters: ['json', 'clear-text'],
     jsonReporter: { fileName: join(cacheDir, 'mutation.json') },
@@ -39,7 +44,7 @@ export function strykerConfig(ctx: CheckContext, mutate: string[], cacheDir: str
   };
 }
 
-type StrykerRun = { json: { files: Record<string, StrykerFile> } } | { error: string; code: number } | { skipped: string; detail?: string };
+type StrykerRun = { json: { files: Record<string, StrykerFile> } } | { error: string; code: number; crashed?: boolean } | { skipped: string; detail?: string };
 
 /** Run Stryker on targets. GUARDRAILS_MUTATION=1 lets a project's vitest config drop slow suites. */
 function runStryker(ctx: CheckContext, targets: string[]): StrykerRun {
@@ -50,9 +55,14 @@ function runStryker(ctx: CheckContext, targets: string[]): StrykerRun {
   mkdirSync(join(ctx.cwd, cacheDir), { recursive: true });
   const confPath = join(cacheDir, 'stryker.config.json');
   writeFileSync(join(ctx.cwd, confPath), JSON.stringify(strykerConfig(ctx, targets, cacheDir), null, 2));
-  const r = runCommand(`npx stryker run ${JSON.stringify(confPath)}`, ctx.cwd, { GUARDRAILS_MUTATION: '1' }, ctx.config.mutation.timeoutMinutes * 60_000);
   const report = join(ctx.cwd, cacheDir, 'mutation.json');
-  if (!existsSync(report)) return { error: (r.stderr || r.stdout).split('\n').slice(-3).join(' '), code: r.code };
+  // A report from an earlier run (or one committed to the repo) must never stand in for this run's result.
+  rmSync(report, { force: true });
+  const r = runCommand(`npx stryker run ${JSON.stringify(confPath)}`, ctx.cwd, { GUARDRAILS_MUTATION: '1' }, ctx.config.mutation.timeoutMinutes * 60_000);
+  const tail = (r.stderr || r.stdout).split('\n').slice(-3).join(' ');
+  if (!existsSync(report)) return { error: tail, code: r.code };
+  // Stryker is run with thresholds.break null, so a non-zero exit means it crashed or timed out, whatever it left behind.
+  if (r.code !== 0) return { error: tail, code: r.code, crashed: true };
   return { json: JSON.parse(readFileSync(report, 'utf8')) };
 }
 
@@ -75,7 +85,7 @@ export function checkMutation(ctx: CheckContext): CheckOutput {
   const targets = mutationTargets(ctx);
   const r = runStryker(ctx, targets);
   if ('skipped' in r) return { violations: [], metrics: [{ name: 'mutation', value: r.skipped, detail: r.detail }] };
-  if ('error' in r) return { violations: [violation('TEST-8', '(mutation)', `Stryker did not produce a report (exit ${r.code}): ${r.error}`, 'noreport')] };
+  if ('error' in r) return { violations: [violation('TEST-8', '(mutation)', r.crashed ? `Stryker exited with code ${r.code}, so its report cannot be trusted: ${r.error}` : `Stryker did not produce a report (exit ${r.code}): ${r.error}`, r.crashed ? 'crashed' : 'noreport')] };
   const json = r.json;
   const v: Violation[] = [];
   let detected = 0;
@@ -87,13 +97,20 @@ export function checkMutation(ctx: CheckContext): CheckOutput {
     const n = f.mutants.filter((x) => ['Killed', 'Timeout', 'Survived', 'NoCoverage'].includes(x.status)).length;
     detected += k;
     valid += n;
+    const rel = file.replace(`${ctx.cwd}/`, '');
+    // A comment that tells Stryker to skip mutants hides them from the score, so a file that uses one proves nothing. (A file Stryker reports as all Ignored with no comment stays quiet: locked MUT-01 tests pin that.)
+    if (STRYKER_DISABLE.test(readText(ctx.cwd, rel)))
+      v.push(violation('TEST-8', rel, 'contains a "Stryker disable" comment, which hides mutants from the score. Remove it and kill the mutants with real assertions.', 'disabled'));
     if (!n) continue;
     const score = (100 * k) / n;
-    const rel = file.replace(`${ctx.cwd}/`, '');
     perFile.push(`${rel}: ${score.toFixed(1)}% (${k}/${n})`);
     if (score < ctx.config.mutation.break)
       v.push(violation('TEST-8', rel, `mutation score ${score.toFixed(1)}% is below ${ctx.config.mutation.break}% (${n - k} surviving/uncovered of ${n}). Add assertions that kill them.`, 'score'));
   }
+  // A changed target that never reached the report was not tested at all, so it must not pass by omission.
+  const scored = new Set(Object.keys(json.files).map((file) => file.replace(`${ctx.cwd}/`, '')));
+  for (const t of targets)
+    if (!scored.has(t)) v.push(violation('TEST-8', t, 'was not scored: Stryker did not report it. Check the file is covered by the test runner and Stryker can match its path.', 'unscored'));
   const total = valid ? Number(((100 * detected) / valid).toFixed(1)) : 0;
   return { violations: v, metrics: [{ name: 'mutation', value: total, detail: perFile.join('\n') }] };
 }

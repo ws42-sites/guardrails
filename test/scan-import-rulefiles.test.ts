@@ -186,10 +186,10 @@ describe('SCAN-02 Rules from dependency-cruiser and ESLint import exactly or are
 
   it('SCAN-02 locks only paths of plain characters; any other name is skipped with a clean reason', () => {
     const odd = ['src[a]/ruff.toml', 'x{y}/deny.toml', 'pkg!/clippy.toml', 'a b/ruff.toml'];
-    // A bidi name never even gets read (the evidence layer refuses it), so it yields no lock and no entry that could echo it.
+    // A bidi name is listed now that git paths are read with -z. It yields no lock and a skip reason that never echoes the name.
     const out = locks({ [`evil${BIDI}/biome.json`]: 'x = 1\n', 'ok-dir_1.2/@s+t/ruff.toml': 'x = 1\n', ...Object.fromEntries(odd.map((f) => [f, 'x = 1\n'])) });
     expect(paths(out)).toEqual(['ok-dir_1.2/@s+t/ruff.toml']);
-    expect(out.skipped).toHaveLength(odd.length);
+    expect(out.skipped).toHaveLength(odd.length + 1);
     expect((out.skipped ?? []).every((x) => x.reason.includes('is not locked because its name holds characters Guardrails cannot lock safely'))).toBe(true);
     expect(JSON.stringify(out.skipped)).not.toContain(BIDI);
   });

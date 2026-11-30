@@ -1,10 +1,10 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import type { CheckContext, CheckOutput, Violation } from '../types.js';
 import { diffAgainst, isProductFile, violation } from '../util.js';
-import { runCommand } from './run.js';
+import { runFile } from './exec.js';
 
 interface Side { name: string; start: number; end: number }
 interface Clone { firstFile: Side; secondFile: Side }
@@ -15,6 +15,8 @@ function jscpdBin(): string {
   while (!existsSync(join(dir, 'package.json'))) dir = dirname(dir);
   return join(dir, 'bin', 'jscpd');
 }
+
+const DRIVER = "const f=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));process.argv=[process.argv[0],'jscpd',...f.args];require(f.bin)";
 
 /** ARCH-8: copy-paste in the lines this PR adds (Sonar's new-code duplication gate). */
 export function checkDuplication(ctx: CheckContext, files: string[]): CheckOutput {
@@ -31,10 +33,17 @@ export function checkDuplication(ctx: CheckContext, files: string[]): CheckOutpu
   const out = mkdtempSync(join(tmpdir(), 'guardrails-jscpd-'));
   const v: Violation[] = [];
   try {
-    const r = runCommand(
-      `node ${JSON.stringify(jscpdBin())} --min-lines ${d.minLines} --min-tokens ${d.minTokens} --reporters json --output ${JSON.stringify(out)} --silent --absolute ${product.map((f) => JSON.stringify(f)).join(' ')}`,
-      ctx.cwd,
-    );
+    if (!product.length) return { violations: [] };
+    // File names travel in a JSON file read by a tiny driver and the process is spawned without a shell: nothing for a hostile
+    // name to be parsed as, and no command-line length limit.
+    const argsFile = join(out, 'jscpd-args.json');
+    // jscpd auto-loads .jscpd.json and package.json "jscpd" from its cwd, and the PR controls both. An explicit --config outranks
+    // package.json, so ours pins every key that could narrow the scan (ignore lists, formats, size caps, mode, plugins) to the defaults.
+    const confFile = join(out, 'jscpd-config.json');
+    writeFileSync(confFile, JSON.stringify({ ignore: [], ignorePattern: [], format: ['javascript', 'typescript', 'jsx', 'tsx'], formatsExts: {}, mode: 'mild', maxLines: 1000, maxSize: '100kb', blame: false, cache: true, noSymlinks: false, skipLocal: false, ignoreCase: false, gitignore: false, listeners: [], reportersOptions: {}, exitCode: 0 }));
+    const args = ['--config', confFile, '--min-lines', String(d.minLines), '--min-tokens', String(d.minTokens), '--reporters', 'json', '--output', out, '--silent', '--absolute', ...product];
+    writeFileSync(argsFile, JSON.stringify({ bin: jscpdBin(), args }));
+    const r = runFile(process.execPath, ['-e', DRIVER, argsFile], ctx.cwd);
     const report = join(out, 'jscpd-report.json');
     // jscpd writes no report when it finds no clones, so only a failed exit means it crashed.
     if (!existsSync(report) && r.code !== 0) return { violations: [], metrics: [{ name: 'duplication', value: 'error', detail: r.stderr.split('\n')[0] }] };

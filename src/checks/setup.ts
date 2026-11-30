@@ -44,10 +44,17 @@ function checkJestSetup(ctx: CheckContext, files: string[]): Violation[] {
   } catch { /* no or unreadable package.json */ }
   for (const s of declared) {
     const hit = resolveLocal(ctx, s);
-    if (hit && /expect\.hasAssertions\(\s*\)/.test(readText(ctx.cwd, hit))) return [];
+    if (hit && callsHasAssertions(readText(ctx.cwd, hit))) return [];
   }
   const where = configs[0] ?? 'package.json';
   return [violation('TEST-9', where, 'no Jest setup file calls expect.hasAssertions(). Add a setup file containing `beforeEach(() => { expect.hasAssertions(); });` to setupFilesAfterEnv.', 'setup')];
+}
+
+/** A real call: comments are blanked and a constant-false guard (if (false), false &&) does not count. */
+function callsHasAssertions(src: string): boolean {
+  const code = stripComments(src);
+  if (/\bif\s*\(\s*(false|0|!\s*(true|1))\s*\)|\b(false|0)\s*&&/.test(code)) return false;
+  return /expect\.hasAssertions\(\s*\)/.test(code);
 }
 
 /** TEST-9: the test runner's setup must enforce expect.hasAssertions(). */
@@ -58,7 +65,8 @@ function checkAssertionSetup(ctx: CheckContext, files: string[]): Violation[] {
   // Mocha and node:test have no equivalent global hook: the rule does not apply rather than guess.
   if (!runners.vitest && runners.other) return [];
   // Per-package configs in a monorepo count too; their setup paths are relative to their own folder.
-  const configs = files.filter((f) => VITEST_CONFIGS.test(posix.basename(f)));
+  // Only the root config or a package's own config counts: a decoy under a plain folder is never run by the real test command.
+  const configs = files.filter((f) => VITEST_CONFIGS.test(posix.basename(f)) && (posix.dirname(f) === '.' || files.includes(posix.join(posix.dirname(f), 'package.json'))));
   const setupFiles: { entry: string; dir: string }[] = [];
   for (const c of configs) {
     const src = stripComments(readText(ctx.cwd, c));
@@ -69,7 +77,7 @@ function checkAssertionSetup(ctx: CheckContext, files: string[]): Violation[] {
   for (const { entry, dir } of setupFiles) {
     const candidates = [entry, `${entry}.ts`, `${entry}.js`].map((p) => posix.normalize(posix.join(dir, p.replace(/^\.\//, ''))));
     const hit = candidates.find((p) => existsSync(join(ctx.cwd, p)));
-    if (hit && /expect\.hasAssertions\(\s*\)/.test(readText(ctx.cwd, hit))) return [];
+    if (hit && callsHasAssertions(readText(ctx.cwd, hit))) return [];
   }
   const where = configs[0] ?? 'vitest.config.ts';
   return [violation('TEST-9', where, `no Vitest setup file calls expect.hasAssertions(). Add "${SETUP_PACKAGE}" to test.setupFiles.`, 'setup')];
