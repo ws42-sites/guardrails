@@ -58,7 +58,7 @@ export function ropelineBinary(env: NodeJS.ProcessEnv = process.env): string | n
   return null;
 }
 
-interface RopelineTest {
+export interface RopelineTest {
   title: string;
   suites: string[];
   line: number;
@@ -69,7 +69,7 @@ interface RopelineTest {
   each: boolean;
   hash: string;
 }
-interface RopelineFile { path: string; language: string; syntax_error: boolean; truncated: boolean; tests: RopelineTest[] }
+export interface RopelineFile { path: string; language: string; syntax_error: boolean; truncated: boolean; tests: RopelineTest[] }
 
 export interface BridgeRead {
   byFile: Record<string, TestCase[]>;
@@ -93,7 +93,8 @@ function toCase(t: RopelineTest, language: Bridged, cfg: GuardrailsConfig): Test
   return { title: [...t.suites, t.title].join(SEPARATOR[language]), specId, malformedId, line: t.line, expects: t.assertions, matchers: t.matchers, each: t.each, hash: t.hash };
 }
 
-function run(bin: string, folder: string): RopelineFile[] {
+/** One raw `ropeline tests` read, with every field the binary prints (spec_source included). */
+export function runRopeline(bin: string, folder: string): RopelineFile[] {
   const node = /\.[cm]?js$/.test(bin);
   const out = execFileSync(node ? process.execPath : bin, [...(node ? [bin] : []), 'tests', folder], {
     encoding: 'utf8', maxBuffer: 256 << 20, timeout: TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'],
@@ -151,7 +152,7 @@ export function readBridged(cwd: string, cfg: GuardrailsConfig, files: string[])
   let raw = memo.get(key);
   if (!raw) {
     try {
-      raw = run(bin, cwd);
+      raw = runRopeline(bin, cwd);
     } catch (e) {
       raw = { error: (e as Error).message.split('\n')[0] };
     }
@@ -186,7 +187,7 @@ export function readBridgedAt(cwd: string, cfg: GuardrailsConfig, ref: string): 
       at += size + 1;
     }
     const wanted = new Set(candidates);
-    return collect(run(bin, tmp), wanted, cfg, unreadBy(tmp, wanted));
+    return collect(runRopeline(bin, tmp), wanted, cfg, unreadBy(tmp, wanted));
   } catch (e) {
     return { error: (e as Error).message.split('\n')[0] };
   } finally {

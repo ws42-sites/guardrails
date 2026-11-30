@@ -54,7 +54,10 @@ async function cruiseBoundaries(ctx: CheckContext, files: string[]): Promise<Vio
     );
     const out = result.output as unknown as { summary: { violations: DcViolation[] } };
     return out.summary.violations.map((x) => {
-      const [rule, name] = x.rule.name.split(':');
+      // Split on the first colon only: imported rule names hold colons ("dependency-cruiser:no-ui-to-db") and must stay whole.
+      const at = x.rule.name.indexOf(':');
+      const rule = at < 0 ? x.rule.name : x.rule.name.slice(0, at);
+      const name = at < 0 ? '' : x.rule.name.slice(at + 1);
       const def = cfg.architecture.forbidden.find((r, i) => String(r.name ?? i) === name);
       const msg = rule === 'ARCH-6'
         ? `imports fixture ${x.to}. Only tests and dev-only code may load fixtures.`
