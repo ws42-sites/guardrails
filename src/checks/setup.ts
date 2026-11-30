@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join, posix } from 'node:path';
+import { stripComments } from '../strip-comments.js';
 import type { CheckContext, CheckOutput, Violation } from '../types.js';
 import { globToRegex, isTestFile, listFiles, readText, violation } from '../util.js';
 
@@ -7,19 +8,66 @@ const VITEST_CONFIGS = /^(vitest|vite)\.config\.(ts|mts|cts|js|mjs|cjs)$|^vitest
 const SETUP_PACKAGE = '@ws42ca/guardrails/vitest-setup';
 const LEGACY_SETUP_PACKAGE = '@ws42/guardrails/vitest-setup';
 
-/** TEST-9: Vitest setupFiles must enforce expect.hasAssertions(). */
+const JEST_CONFIGS = /^jest\.config\.(js|ts|mjs|cjs|json)$/;
+const MOCHA_CONFIGS = /^\.mocharc(\..+)?$/;
+
+interface Runners { vitest: boolean; jest: boolean; other: boolean }
+
+/** Self-contained runner sniffing: config files first, then package.json. No runner found means "treat as Vitest". */
+function detectRunners(ctx: CheckContext, files: string[]): Runners {
+  let pkg: { dependencies?: object; devDependencies?: object; scripts?: { test?: string }; jest?: unknown } = {};
+  try { pkg = JSON.parse(readText(ctx.cwd, 'package.json')) as typeof pkg; } catch { /* no or unreadable package.json */ }
+  const deps = { ...pkg.dependencies, ...pkg.devDependencies } as Record<string, unknown>;
+  const dep = (...names: string[]): boolean => names.some((n) => n in deps);
+  return {
+    vitest: files.some((f) => VITEST_CONFIGS.test(f)) || dep('vitest'),
+    jest: files.some((f) => JEST_CONFIGS.test(f)) || pkg.jest !== undefined || dep('jest', 'ts-jest', 'babel-jest'),
+    other: files.some((f) => MOCHA_CONFIGS.test(f)) || dep('mocha') || /node\s+--test/.test(pkg.scripts?.test ?? ''),
+  };
+}
+
+const resolveLocal = (ctx: CheckContext, s: string): string | undefined =>
+  [s, `${s}.ts`, `${s}.js`].map((p) => posix.normalize(p.replace(/^<rootDir>\//, '').replace(/^\.\//, ''))).find((p) => existsSync(join(ctx.cwd, p)));
+
+/** TEST-9 for Jest: setupFilesAfterEnv must reach a local file that calls expect.hasAssertions(). */
+function checkJestSetup(ctx: CheckContext, files: string[]): Violation[] {
+  const configs = files.filter((f) => JEST_CONFIGS.test(f));
+  const declared: string[] = [];
+  for (const c of configs) {
+    const src = stripComments(readText(ctx.cwd, c));
+    for (const m of src.matchAll(/setupFilesAfterEnv['"]?\s*:\s*(\[[^\]]*\]|['"`][^'"`]+['"`])/g))
+      for (const s of m[1].matchAll(/['"`]([^'"`]+)['"`]/g)) declared.push(s[1]);
+  }
+  try {
+    const pkg = JSON.parse(readText(ctx.cwd, 'package.json')) as { jest?: { setupFilesAfterEnv?: string[] } };
+    declared.push(...(pkg.jest?.setupFilesAfterEnv ?? []));
+  } catch { /* no or unreadable package.json */ }
+  for (const s of declared) {
+    const hit = resolveLocal(ctx, s);
+    if (hit && /expect\.hasAssertions\(\s*\)/.test(readText(ctx.cwd, hit))) return [];
+  }
+  const where = configs[0] ?? 'package.json';
+  return [violation('TEST-9', where, 'no Jest setup file calls expect.hasAssertions(). Add a setup file containing `beforeEach(() => { expect.hasAssertions(); });` to setupFilesAfterEnv.', 'setup')];
+}
+
+/** TEST-9: the test runner's setup must enforce expect.hasAssertions(). */
 function checkAssertionSetup(ctx: CheckContext, files: string[]): Violation[] {
   if (!files.some((f) => isTestFile(ctx.config, f))) return [];
-  const configs = files.filter((f) => VITEST_CONFIGS.test(f));
-  const setupFiles: string[] = [];
+  const runners = detectRunners(ctx, files);
+  if (!runners.vitest && runners.jest) return checkJestSetup(ctx, files);
+  // Mocha and node:test have no equivalent global hook: the rule does not apply rather than guess.
+  if (!runners.vitest && runners.other) return [];
+  // Per-package configs in a monorepo count too; their setup paths are relative to their own folder.
+  const configs = files.filter((f) => VITEST_CONFIGS.test(posix.basename(f)));
+  const setupFiles: { entry: string; dir: string }[] = [];
   for (const c of configs) {
-    const src = readText(ctx.cwd, c);
+    const src = stripComments(readText(ctx.cwd, c));
     for (const m of src.matchAll(/setupFiles\s*:\s*(\[[^\]]*\]|['"`][^'"`]+['"`])/g))
-      for (const s of m[1].matchAll(/['"`]([^'"`]+)['"`]/g)) setupFiles.push(s[1]);
+      for (const s of m[1].matchAll(/['"`]([^'"`]+)['"`]/g)) setupFiles.push({ entry: s[1], dir: posix.dirname(c) });
   }
-  if (setupFiles.some((s) => s.includes(SETUP_PACKAGE) || s.includes(LEGACY_SETUP_PACKAGE))) return [];
-  for (const s of setupFiles) {
-    const candidates = [s, `${s}.ts`, `${s}.js`].map((p) => posix.normalize(p.replace(/^\.\//, '')));
+  if (setupFiles.some((s) => s.entry.includes(SETUP_PACKAGE) || s.entry.includes(LEGACY_SETUP_PACKAGE))) return [];
+  for (const { entry, dir } of setupFiles) {
+    const candidates = [entry, `${entry}.ts`, `${entry}.js`].map((p) => posix.normalize(posix.join(dir, p.replace(/^\.\//, ''))));
     const hit = candidates.find((p) => existsSync(join(ctx.cwd, p)));
     if (hit && /expect\.hasAssertions\(\s*\)/.test(readText(ctx.cwd, hit))) return [];
   }
@@ -27,7 +75,9 @@ function checkAssertionSetup(ctx: CheckContext, files: string[]): Violation[] {
   return [violation('TEST-9', where, `no Vitest setup file calls expect.hasAssertions(). Add "${SETUP_PACKAGE}" to test.setupFiles.`, 'setup')];
 }
 
-interface OwnerRule { re: RegExp; owners: number }
+// The template ships this literal; it names nobody, so it must not count as an owner.
+const OWNER_PLACEHOLDER = '@OWNER';
+interface OwnerRule { re: RegExp; owners: number; placeholders: number }
 function parseCodeowners(src: string): OwnerRule[] {
   const out: OwnerRule[] = [];
   for (const raw of src.split('\n')) {
@@ -39,7 +89,8 @@ function parseCodeowners(src: string): OwnerRule[] {
     p = p.replace(/^\//, '');
     if (p.endsWith('/')) p += '**';
     else if (!p.includes('*')) p = `${p}{,/**}`;
-    out.push({ re: globToRegex(anchored ? p : `**/${p}`), owners: owners.length });
+    const real = owners.filter((o) => o !== OWNER_PLACEHOLDER).length;
+    out.push({ re: globToRegex(anchored ? p : `**/${p}`), owners: real, placeholders: owners.length - real });
   }
   return out;
 }
@@ -52,10 +103,14 @@ function checkCodeowners(ctx: CheckContext, files: string[]): Violation[] {
   if (!file) return [violation('CFG-2', '.github/CODEOWNERS', `missing. It must assign an owner to ${required.join(', ')}.`, 'missing')];
   const rules = parseCodeowners(readText(ctx.cwd, file));
   const v: Violation[] = [];
+  let placeholder = false;
   for (const path of required) {
     const last = [...rules].reverse().find((r) => r.re.test(path));
-    if (!last || last.owners === 0) v.push(violation('CFG-2', file, `does not assign an owner to ${path}.`, `path:${path}`));
+    if (last && last.owners === 0 && last.placeholders > 0) placeholder = true;
+    else if (!last || last.owners === 0) v.push(violation('CFG-2', file, `does not assign an owner to ${path}.`, `path:${path}`));
   }
+  // One message per file: the fix is the same wherever the placeholder sits.
+  if (placeholder) v.push(violation('CFG-2', file, 'still has the @OWNER placeholder. Run "guardrails init --owner @you" or put a real owner in CODEOWNERS.', 'placeholder'));
   return v;
 }
 

@@ -2,8 +2,11 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.js';
+import { detect, type Detection } from './detect.js';
+import { planAssertionSetup } from './init-wire.js';
+import { UNREAD_EXT } from './languages.js';
 import { auditSuite, readSuiteBaseline, toBaseline, writeSuiteBaseline } from './test-suite.js';
-import { listFiles, SKIP_DIRS } from './util.js';
+import { listFiles, SKIP_DIRS, SOURCE_EXT } from './util.js';
 
 const TEMPLATE = join(dirname(fileURLToPath(import.meta.url)), '..', 'template');
 const FILES = ['guardrails.config.json', 'AGENTS.md', 'GEMINI.md', 'CLAUDE.md', '.github/CODEOWNERS', '.github/workflows/guardrails.yml', ...HOOK_FILES(), '.codex/config.toml'];
@@ -38,7 +41,9 @@ export function mergeSettings(existing: Json, add: Json): Json {
   return out;
 }
 
-export interface InitOptions { cwd: string; owner?: string; base?: string; force?: boolean; preset?: string }
+/** Filled in by init() for callers that explain the result: what was detected and which test-config edits could not be made safely. */
+export interface InitNotes { detection?: Detection; remedies: string[] }
+export interface InitOptions { cwd: string; owner?: string; base?: string; force?: boolean; preset?: string; /** Compute the result without touching the disk. */ dryRun?: boolean; notes?: InitNotes }
 /** `written` is every file init changed; `merged` is the part of it that was added into a file that already existed. */
 export interface InitResult { written: string[]; skipped: string[]; merged?: string[] }
 
@@ -84,21 +89,53 @@ function mergeAgentFile(file: string, current: string, body: string, dest: strin
   return current.includes('AGENTS.md') ? null : upsertMarked(current, POINTER);
 }
 
-/** Guess tiers, roots and entries from what exists, so a fresh repo starts close to right. */
-export function guessConfig(cwd: string, template: Record<string, unknown>, base: string): Record<string, unknown> {
+/** package.json main and bin targets that exist on disk: real entry points for ARCH-3. */
+function packageEntries(cwd: string): string[] {
+  try {
+    const pkg = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')) as { main?: unknown; bin?: unknown };
+    const bin = typeof pkg.bin === 'string' ? [pkg.bin] : pkg.bin && typeof pkg.bin === 'object' ? Object.values(pkg.bin) : [];
+    return [pkg.main, ...bin].filter((v): v is string => typeof v === 'string').map((v) => v.replace(/^\.\//, '')).filter((v) => existsSync(join(cwd, v)));
+  } catch {
+    return [];
+  }
+}
+
+/** Fill tiers, roots, entries and test settings from what detection found, so a fresh repo starts close to right. */
+export function guessConfig(cwd: string, template: Record<string, unknown>, base: string, detection: Detection = detect(cwd)): Record<string, unknown> {
   const has = (p: string) => existsSync(join(cwd, p));
-  const roots = ['src', 'functions', 'app', 'server', 'lib', 'api'].filter(has);
+  const roots = detection.sourceRoots;
   const T1 = ['functions/api/**', 'src/lib/storage/**', 'src/lib/auth/**', 'src/lib/auth.ts', 'src/server/**', 'api/**', 'server/**'].filter((g) => has(g.replace(/\/\*\*$/, '')));
-  const entries = ['src/main.tsx', 'src/main.ts', 'src/index.ts', 'src/index.tsx', 'src/pages/**/*.astro', 'functions/**/*.ts'].filter((g) => has(g.split('/').filter((_, i, a) => !a.slice(0, i + 1).some((x) => x.includes('*'))).join('/')));
-  const cfg = { ...template, baseBranch: base, sourceRoots: roots.length ? roots : ['src'] } as Record<string, any>;
-  cfg.tiers = { T1, T2: has('src/lib') ? ['src/lib/**'] : [], T3: roots.map((r) => `${r}/**`) };
-  cfg.architecture = { ...cfg.architecture, entries: entries.length ? entries : cfg.architecture.entries };
+  const legacy = ['src/main.tsx', 'src/main.ts', 'src/index.ts', 'src/index.tsx', 'src/pages/**/*.astro', 'functions/**/*.ts'].filter((g) => has(g.split('/').filter((_, i, a) => !a.slice(0, i + 1).some((x) => x.includes('*'))).join('/')));
+  const rootEntries = roots.flatMap((r) => ['main.tsx', 'main.ts', 'index.ts', 'index.tsx'].map((n) => `${r}/${n}`)).filter(has);
+  const entries = [...new Set([...legacy, ...rootEntries, ...packageEntries(cwd)])];
+  // CHECK-1 also names languages by file extension, so accept those too or a Java repo would still block.
+  const present = new Set<string>(detection.unreadLanguages);
+  for (const f of listFiles(cwd)) {
+    const lang = UNREAD_EXT[/\.([a-z0-9+]+)$/i.exec(f)?.[1]?.toLowerCase() ?? ''];
+    if (lang) present.add(lang);
+  }
+  const hasJs = listFiles(cwd).some((f) => SOURCE_EXT.test(f));
+  const cfg = { ...template, baseBranch: base, sourceRoots: roots } as Record<string, any>;
+  cfg.tiers = { T1, T2: roots.map((r) => `${r}/lib`).filter(has).map((r) => `${r}/**`), T3: roots.map((r) => `${r}/**`) };
+  cfg.architecture = { ...cfg.architecture, entries: entries.length ? entries : hasJs ? cfg.architecture.entries : [] };
+  cfg.tests = { globs: detection.testGlobs, ...(detection.testCommand ? { command: detection.testCommand } : {}) };
+  if (present.size) cfg.coverage = { acknowledged: [...present] };
   return cfg;
 }
 
 export function init(opts: InitOptions): InitResult {
-  const owner = opts.owner ?? '@OWNER';
-  const base = opts.base ?? 'main';
+  const files0 = listFiles(opts.cwd);
+  const detection = detect(opts.cwd, files0);
+  // An unknown owner stays @OWNER on purpose: CFG-2 flags it with the exact fix instead of guessing a stranger.
+  // The git remote is only a suggestion (see detection.ownerSuggestion), never accepted here.
+  const owner = opts.owner ?? detection.owner ?? '@OWNER';
+  const base = opts.base ?? detection.baseBranch;
+  const dry = !!opts.dryRun;
+  const put = (dest: string, body: string) => {
+    if (dry) return;
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, body);
+  };
   const written: string[] = [];
   const skipped: string[] = [];
   const merged: string[] = [];
@@ -118,7 +155,10 @@ export function init(opts: InitOptions): InitResult {
         if (next === null) { skipped.push(f); continue; }
         body = next;
       } else if (f.endsWith('CODEOWNERS')) {
-        const next = mergeCodeowners(readFileSync(dest, 'utf8'), body);
+        // A rerun with --owner must be able to finish a placeholder left by the first run, or the printed fix does nothing.
+        const current = readFileSync(dest, 'utf8');
+        const filled = opts.owner ? current.replace(/^(?!\s*#).*$/gm, (line) => line.replace(/@OWNER\b/g, opts.owner as string)) : current;
+        const next = mergeCodeowners(filled, body) ?? (filled === current ? null : filled);
         if (next === null) { skipped.push(f); continue; }
         body = next;
       } else if (!HOOK_FILES().includes(f)) {
@@ -136,8 +176,7 @@ export function init(opts: InitOptions): InitResult {
     }
     if (!site && f === 'guardrails.config.json') body = `${JSON.stringify(guessConfig(opts.cwd, JSON.parse(body), base), null, 2)}\n`;
     if (existsSync(dest) && !opts.force) merged.push(f);
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, body);
+    put(dest, body);
     written.push(f);
   }
   if (!site) {
@@ -145,13 +184,21 @@ export function init(opts: InitOptions): InitResult {
     const line = readFileSync(join(TEMPLATE, '.gemini/.env'), 'utf8');
     const cur = existsSync(envFile) ? readFileSync(envFile, 'utf8') : null;
     if (cur === null || !/^GUARDRAILS_AGENT=/m.test(cur)) {
-      mkdirSync(dirname(envFile), { recursive: true });
-      writeFileSync(envFile, cur === null ? line : `${cur.replace(/\n?$/, '\n')}${line}`);
+      put(envFile, cur === null ? line : `${cur.replace(/\n?$/, '\n')}${line}`);
       if (cur !== null) merged.push('.gemini/.env');
       written.push('.gemini/.env');
     } else skipped.push('.gemini/.env');
   }
-  const ignore = ensureGitignore(opts.cwd);
+  if (!site) {
+    const wiring = planAssertionSetup(opts.cwd, detection, files0);
+    for (const op of wiring.ops) {
+      put(join(opts.cwd, op.file), op.body);
+      written.push(op.file);
+      if (op.existed) merged.push(op.file);
+    }
+    if (opts.notes) Object.assign(opts.notes, { detection, remedies: wiring.remedies });
+  }
+  const ignore = ensureGitignore(opts.cwd, dry);
   if (ignore === 'skipped') skipped.push('.gitignore');
   else {
     written.push('.gitignore');
@@ -169,11 +216,11 @@ function ignoreKey(line: string): string {
   return text.replace(/^\//, '').replace(/\/\*\*$/, '').replace(/\/$/, '');
 }
 
-function ensureGitignore(cwd: string): 'created' | 'merged' | 'skipped' {
+function ensureGitignore(cwd: string, dry = false): 'created' | 'merged' | 'skipped' {
   const dest = join(cwd, '.gitignore');
   const entries = GITIGNORE_NAMES.map((name) => `${name}/`);
   if (!existsSync(dest)) {
-    writeFileSync(dest, `${entries.join('\n')}\n`);
+    if (!dry) writeFileSync(dest, `${entries.join('\n')}\n`);
     return 'created';
   }
   const current = readFileSync(dest, 'utf8');
@@ -181,7 +228,7 @@ function ensureGitignore(cwd: string): 'created' | 'merged' | 'skipped' {
   const missing = entries.filter((entry) => !have.has(ignoreKey(entry)));
   if (!missing.length) return 'skipped';
   const eol = current.includes('\r\n') ? '\r\n' : '\n';
-  writeFileSync(dest, `${current.replace(/\s*$/, '')}${eol}${missing.join(eol)}${eol}`);
+  if (!dry) writeFileSync(dest, `${current.replace(/\s*$/, '')}${eol}${missing.join(eol)}${eol}`);
   return 'merged';
 }
 

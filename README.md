@@ -29,28 +29,19 @@ There are 50 rules. `npx guardrails explain` lists them, and `npx guardrails exp
 
 ## Five-minute quickstart
 
-Requires **Node 20+** inside a **git repository** (for a brand-new folder, run `git init -b main` and ensure `package.json` and `src/` exist first). Optional peers for the Vitest setup and mutation testing: `npm i -D vitest@^4.1.12 @stryker-mutator/core@9.6.1 @stryker-mutator/vitest-runner@9.6.1`.
+Requires **Node 20+** inside a **git repository** (for a brand-new folder, run `git init -b main` first).
 
 ```bash
-# 1. Install
-npm i -D @ws42ca/guardrails
-
-# 2. Scaffold config, AGENTS.md (+ CLAUDE.md/GEMINI.md pointers), CODEOWNERS, CI workflow and agent hooks
-npx guardrails init --owner @your-github-handle --base main
-
-# 3. If the repo already has test files, wire expect.hasAssertions() in vitest.config.ts (TEST-9 is never baselined):
-#    import { defineConfig } from 'vitest/config';
-#    export default defineConfig({ test: { setupFiles: ['@ws42ca/guardrails/vitest-setup'] } });
-
-# 4. Record today's baselineable findings (the baseline only shrinks) and run every check
-npx guardrails baseline
-npx guardrails check
-
-# 5. Commit the setup on main, then run diff rules on a feature branch
+npx @ws42ca/guardrails init
 git add -A && git commit -m "chore: add guardrails"
-git checkout -b my-change
-npx guardrails check --base main --fails-on-base          # use --base origin/main once pushed to a remote
 ```
+
+That is the whole setup. `init` detects your stack (test runner, source folders, base branch, owner), writes the config, agent files, CODEOWNERS, CI workflow and agent hooks, wires `expect.hasAssertions()` into Vitest or Jest without a new dependency, records today's findings as the baseline, runs every check and prints a plain summary. The summary lists what is protected (tests found, specs, check groups that ran), what is **not** protected (languages the code rules cannot read yet, rules that do not apply to your runner) and, when something still blocks, the one-line fix for each; it ends with `Ready: commit these files.` once the checks pass.
+
+- `npx @ws42ca/guardrails init --dry-run` shows what it detected and which files it would write or edit, and writes nothing.
+- `npx @ws42ca/guardrails doctor` prints the same summary for any repo at any time and never fails.
+- Pass `--owner @your-github-handle` when `init` cannot tell who owns the repo, or `--no-check` to only write files.
+- Optional peers for the Vitest setup and mutation testing: `npm i -D vitest@^4.1.12 @stryker-mutator/core@9.6.1 @stryker-mutator/vitest-runner@9.6.1`. Then, on a feature branch, run `npx guardrails check --base main --fails-on-base` (use `--base origin/main` once pushed to a remote).
 
 `init` never overwrites an existing file unless you pass `--force`. In an existing repo it merges between `<!-- guardrails:start -->` and `<!-- guardrails:end -->` markers in `AGENTS.md`, `CLAUDE.md` and `GEMINI.md`, merges hook/MCP settings, appends missing `.codex/config.toml` tables and missing `.github/CODEOWNERS` paths, and prints `created`, `merged` or `skipped` per file. It also creates `.gitignore`, or appends any missing lines, for `node_modules/`, `dist/`, `coverage/`, `.stryker-tmp/` and the other generated directories. Checks skip those directories even when they are not ignored, so a dependency's tests are not baselined and do not fail TEST-9. A fresh `init` with no test files (or with `@ws42ca/guardrails/vitest-setup` configured) passes `npx guardrails check` out of the box; runbook, CI and suite standards stay off until `npx guardrails init runbook`.
 
@@ -135,6 +126,8 @@ Global options where applicable: `--cwd <dir>`, `--base <ref>`, `--labels <a,b>`
 |---|---|
 | `guardrails --help` | Print CLI commands and options (exit `0`; unknown commands exit `2`) |
 | `guardrails init [--owner @handle] [--base main] [--preset site\|small-business] [--force]` | Scaffold or safely merge config, agent files, CODEOWNERS, workflow and hooks |
+| `guardrails init [--dry-run] [--no-check]` | One-command setup: detect the stack, write and wire everything, record the baseline, run the checks and print what is and is not protected |
+| `guardrails doctor` | Run every check and print the same plain summary and detection; writes nothing, exits `0` |
 | `guardrails init runbook [--force]` | Write `RUNBOOK.md`, stub standard scripts, update `TESTING.md` and suite baseline, and enable `runbook`, `ci`, `testSuite` |
 | `guardrails check [--base ref] [--fails-on-base] [--clock-shift] [--mutation] [--mutate globs] [--review] [--only groups] [--no-knip] [--specs IDs]` | Run checks (`--only`: `docs,runbook,ci,suite,setup,tests,lint,arch,gaming,flags,scope,journeys,failbase,clock,mutation,languages,review`). Exit `1` on blocking findings |
 | `guardrails report [--format text\|json\|markdown] [--report <file>]` | Run checks and print a report (exit `0`), or re-render a saved JSON `--report` without re-running |

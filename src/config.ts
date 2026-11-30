@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { configFromSources } from './config-md.js';
+import { LANGUAGE_NAMES, isLanguageName } from './languages.js';
 import { RULE_IDS } from './rules.js';
 
 function lazySchema<T extends z.ZodTypeAny>(build: () => T): T {
@@ -365,6 +366,15 @@ const configSchema = z
       }),
     baselineFile: z.string().default('.guardrails/baseline.json'),
     flagsFile: z.string().default('.guardrails/flags.json'),
+    coverage: z
+      .object({
+        /** CHECK-1: languages the code rules cannot read, accepted by a code owner. Names as CHECK-1 prints them, any case. */
+        acknowledged: z
+          .array(z.string().refine(isLanguageName, { message: `unknown language (CFG-1); allowed: ${LANGUAGE_NAMES.join(', ')}` }))
+          .default([]),
+      })
+      .strict()
+      .default({}),
     labels: z
       .object({
         /** A code owner approved growing the baseline (BASE-1, SUITE-6). */

@@ -7,6 +7,14 @@ Version: 0.7.0 · Date: 2026-11-21
 
 ### Added
 - Python, Rust and Go tests count toward specs when the `ropeline` binary is installed (its npm platform package, `PATH`, or `ROPELINE_BINARY`); nothing to configure. They feed TEST-1, TEST-2, TEST-4, TEST-5W, TEST-7 and TEST-10, are compared with the base branch from git without a checkout, and CHECK-1 drops to a warning for those languages. A spec ID decoded from a function name that matches no spec counts as untagged. A binary that fails is a CHECK-1 finding.
+- `coverage.acknowledged` lists languages the code rules cannot read that a code owner accepts. CHECK-1 then warns with a plain "not protected" line instead of blocking, and growing the list counts as weakening.
+- `guardrails doctor` prints what is and is not protected, with the one-line fix for anything blocking.
+
+### Changed
+- `init` is one command that ends with a passing check. It detects the stack (Vitest, Jest, Mocha or node:test; npm, pnpm, Cargo and Go workspaces; Python, Go and Rust), writes runner-aware settings and source roots, and wires "every test must assert" for Vitest or Jest with small text edits that skip comments, or prints the one-line fix when a config is too unusual to edit. It then records the baseline (never when an agent runs it), runs the checks and prints a summary. `init --dry-run` writes nothing; `init --no-check` skips the baseline and checks.
+- TEST-9 covers Jest (`setupFilesAfterEnv`). Mocha and node:test projects are not checked, and a project with no detectable runner keeps the Vitest check.
+- CFG-2 no longer accepts the `@OWNER` placeholder. `init` uses only a real owner (`--owner`, or an existing CODEOWNERS line) and suggests one from the git remote.
+- ARCH-3 skips knip when there is no package.json or no entry file to start from, instead of reporting a crash.
 
 ### Fixed
 - `check` no longer prints PASS for code it could not read. New rule CHECK-1 lists Python, Rust, Go and other files the rules cannot parse. It blocks when the project has no JavaScript or TypeScript that Guardrails reads, so "tests: 0" can't masquerade as a pass, and warns when only part of the project is unread. A checker that crashes (knip for ARCH-3, jscpd for ARCH-8, the base worktree for TEST-11) is now a CHECK-1 finding at that rule's mode instead of a metric line under PASS. CHECK-1 is never baselined. A code owner can accept the gap by setting it to `warn`.
