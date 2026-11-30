@@ -26,6 +26,7 @@ describe('CI-02 a selection above the share limit selects all with ABOVE_THRESHO
     const r = repo(suite(20, 10)).commit().write(touch);
     const out = await affectedTests(r.dir, r.ctx().config, 'HEAD');
     expect([out.all, out.tests.length]).toEqual([false, 10]);
+    expect([out.code ?? null, out.edges.length, out.totals]).toEqual([null, 10, { tests: 20, e2e: 0 }]);
   });
 
   it('CI-02 the limit is strict: exactly 50% passes at maxFraction 0.5 and trips at 0.4', async () => {
