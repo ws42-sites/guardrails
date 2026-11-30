@@ -76,5 +76,6 @@ describe('CI-02 docs-only changes and changed tests', () => {
     r.write({ 'src/lib/y.ts': "import './x';\nexport const y = 2;\n" });
     const out = await affectedTests(r.dir, r.ctx().config, 'HEAD');
     expect([out.all, out.tests]).toEqual([false, ['src/lib/c.test.ts']]);
+    expect(out.edges).toEqual([{ test: 'src/lib/c.test.ts', kind: 'import', path: 'src/lib/y.ts' }]);
   });
 });
