@@ -330,6 +330,17 @@ const configSchema = z
           .object({ maxFraction: z.number().min(0).max(1).default(0.6), minTests: z.number().int().nonnegative().default(20) })
           .strict()
           .default({}),
+        /** How old the last green nightly may be before a merge-depth selection runs everything. 0 turns the rule off. */
+        nightly: z.object({ maxAgeDays: z.number().int().nonnegative().default(2) }).strict().default({}),
+        /** Where selection misses (a test failed nightly that the selection skipped) and what was learned from them are kept. Both only grow. */
+        misses: z
+          .object({
+            file: repoPath.default('.guardrails/misses.json'),
+            learnedEdges: repoPath.default('.guardrails/learned-edges.json'),
+            runAllDays: z.number().int().positive().default(7),
+          })
+          .strict()
+          .default({}),
         /** Safety nets that genuinely do not apply, with the reason. */
         na: z.object({ nightly: z.string().min(10).optional(), preDeploy: z.string().min(10).optional() }).strict().default({}),
       })

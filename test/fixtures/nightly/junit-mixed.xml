@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="pytest" file="tests/test_a.py">
+    <testcase classname="tests.test_a" name="ok"/>
+    <testcase classname="tests.test_a" name="note"><skipped message="not now"/></testcase>
+  </testsuite>
+  <testsuite name="go">
+    <testcase classname="pkg/api" name="TestBad" file="pkg/api/api_test.go"><failure message="a &lt; b"><![CDATA[<boom> not a tag]]></failure></testcase>
+    <testcase classname="pkg/api" name="TestOk" file="pkg/api/api_test.go"/>
+  </testsuite>
+</testsuites>

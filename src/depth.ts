@@ -20,9 +20,12 @@ const parse = (value: string, where: string): Depth => {
  * which leaves today's behaviour alone. Throws on a value that is not a depth, so a typo cannot quietly narrow a run.
  */
 export function resolveDepth(flag: string | undefined, env: NodeJS.ProcessEnv, baseBranch: string): { depth: Depth; source: DepthSource } | null {
-  if (flag !== undefined) return { depth: parse(flag, '--depth'), source: 'flag' };
-  if (env.GUARDRAILS_DEPTH) return { depth: parse(env.GUARDRAILS_DEPTH, 'GUARDRAILS_DEPTH'), source: 'env' };
   const event = env.GITHUB_EVENT_NAME;
+  // A pull request is a merge gate. A step that ran the change's own code could set GUARDRAILS_DEPTH=dev to skip the
+  // nightly and miss checks, so on a pull request event nothing narrows the depth below merge.
+  const floor = (d: Depth): Depth => (d === 'dev' && (event === 'pull_request' || event === 'pull_request_target') ? 'merge' : d);
+  if (flag !== undefined) return { depth: floor(parse(flag, '--depth')), source: 'flag' };
+  if (env.GUARDRAILS_DEPTH) return { depth: floor(parse(env.GUARDRAILS_DEPTH, 'GUARDRAILS_DEPTH')), source: 'env' };
   if (event === 'pull_request' || event === 'pull_request_target') return { depth: 'merge', source: 'ci' };
   if (event === 'schedule' || event === 'workflow_dispatch') return { depth: 'release', source: 'ci' };
   if (event === 'push') {
