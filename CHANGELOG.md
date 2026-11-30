@@ -5,6 +5,9 @@ Version: 0.7.0 · Date: 2026-11-21
 
 ## [Unreleased]
 
+### Added
+- Python, Rust and Go tests count toward specs when the `ropeline` binary is installed (its npm platform package, `PATH`, or `ROPELINE_BINARY`); nothing to configure. They feed TEST-1, TEST-2, TEST-4, TEST-5W, TEST-7 and TEST-10, are compared with the base branch from git without a checkout, and CHECK-1 drops to a warning for those languages. A spec ID decoded from a function name that matches no spec counts as untagged. A binary that fails is a CHECK-1 finding.
+
 ### Fixed
 - `check` no longer prints PASS for code it could not read. New rule CHECK-1 lists Python, Rust, Go and other files the rules cannot parse. It blocks when the project has no JavaScript or TypeScript that Guardrails reads, so "tests: 0" can't masquerade as a pass, and warns when only part of the project is unread. A checker that crashes (knip for ARCH-3, jscpd for ARCH-8, the base worktree for TEST-11) is now a CHECK-1 finding at that rule's mode instead of a metric line under PASS. CHECK-1 is never baselined. A code owner can accept the gap by setting it to `warn`.
 - ARCH-8 used to report `duplication: error` whenever new code had no copies, because jscpd writes no report in that case. It now reports `duplication.newCode: 0%`, and only a failed jscpd exit counts as an error.

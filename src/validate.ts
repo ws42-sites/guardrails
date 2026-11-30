@@ -1,6 +1,7 @@
 import { loadConfig } from './config.js';
 import { indexTests, specMatrix } from './checks/tests.js';
 import type { CheckContext } from './types.js';
+import { bridgedLanguage } from './ropeline.js';
 import { diffAgainst, isProductFile, isTestFile, tierOf } from './util.js';
 
 export interface ValidateTestInput { cwd: string; specId: string; testFile?: string; plannedLines?: number; base?: string | null }
@@ -20,7 +21,8 @@ export function validateTest(input: ValidateTestInput): ValidateTestResult {
   }
   if (row.tests.length >= config.specs.maxTestsPerId)
     problems.push(`${row.id} already has ${row.tests.length} tests (cap ${config.specs.maxTestsPerId}). Extend an it.each table instead of adding a test.`);
-  if (input.testFile && !isTestFile(config, input.testFile)) problems.push(`${input.testFile} does not match tests.globs ${JSON.stringify(config.tests.globs)}.`);
+  // Python, Rust and Go test files are found by their runner's naming convention, not tests.globs.
+  if (input.testFile && !isTestFile(config, input.testFile) && !bridgedLanguage(input.testFile)) problems.push(`${input.testFile} does not match tests.globs ${JSON.stringify(config.tests.globs)}.`);
   let budget: string | undefined;
   if (ctx.base) {
     const diff = diffAgainst(ctx.cwd, ctx.base);
