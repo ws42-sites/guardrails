@@ -20,8 +20,9 @@ describe('BAN-02 a regex literal holding a backtick cannot hide comments as temp
     expect(await lint({ 'src/core/a.test.ts': src })).toEqual(BANS);
   });
 
-  it('keeps the exemptions for a real fake clock call and a real seed', async () => {
+  it('keeps the exemptions only for a real fake clock call and a real seed, not a comment of them', async () => {
     const real = 'vi.useFakeTimers();\nconst seed = 1;\n' + USES;
+    expect(await lint({ 'src/core/a.test.ts': RE + USES + '// seed\n// vi.useFakeTimers()\n' })).toEqual(BANS);
     expect(await lint({ 'src/core/a.test.ts': real })).toEqual([]);
     expect(await lint({ 'src/core/a.test.ts': RE + real })).toEqual([]);
   });
