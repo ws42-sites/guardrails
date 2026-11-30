@@ -9,7 +9,8 @@ import { toJson, toMarkdown, toText } from './report.js';
 import { init, initRunbook, type InitNotes } from './init.js';
 import { describeDetection, doctor, finishInit, installRemedy } from './summary.js';
 import { secretsCheck, smoke } from './runbook-cmds.js';
-import { affectedTests } from './affected.js';
+import { affectedTests, releaseSelection } from './affected.js';
+import { DEPTH_LABEL, resolveDepth } from './depth.js';
 import { buildProof, explainLines, verifyProof } from './affected-proof.js';
 import { auditSuite, byKind, ratchetSuite, readSuiteBaseline, regressions, suiteMarkdown, toBaseline, writeSuiteBaseline } from './test-suite.js';
 import { shardFiles } from './shard.js';
@@ -42,11 +43,11 @@ Commands
   check-links <dir> [--require-contact]   Check built HTML references; exit 1 for broken links, 2 for bad usage
   smoke --url <u> [--sitemap] [paths]   Read-only GET of each path (default /); fails on a status >= 400. SMOKE_URL overrides --url
   secrets-check --require A,B -- <list cmd>   Fails unless every name appears in the provider's list output (never printed)
-  affected [--base ref] [--e2e] [--run "<cmd>"] [--json] [--explain] [--proof <path>] [--verify <proof.json>]   Tests affected by the change (dependency graph); --run appends them to <cmd>, all of them when a global file changed or the change cannot be traced. --json prints guardrails.selection/1; --explain says why each test runs; --proof writes the JSON to a file; --verify recomputes a proof and exits 1 on any difference
+  affected [--base ref] [--depth dev|merge|release] [--e2e] [--run "<cmd>"] [--json] [--explain] [--proof <path>] [--verify <proof.json>]   Tests affected by the change (dependency graph); --run appends them to <cmd>, all of them when a global file changed or the change cannot be traced. --json prints guardrails.selection/1; --explain says why each test runs; --proof writes the JSON to a file; --verify recomputes a proof and exits 1 on any difference
   check-tests [--update-baseline] [--format text|json|markdown]   Test-suite audit (SUITE-1..6): banned patterns, 300-line cap, fixed sleeps, real clock in asserts, duplicate families, test/product ratio. Exit 1 on regressions vs the baseline
   shard --shard i/n [--e2e] [--glob g] [--run "<cmd>"]   Test files for shard i of n, balanced by size; --run appends them to <cmd>
   init runbook         Scaffold RUNBOOK.md, stub deploy/deploy:preview/rollback/smoke/secrets:check scripts, enable RUN-1..4
-  check                Run all checks. Exit 1 on blocking findings.
+  check [--depth dev|merge|release] [--changed]   Run all checks. Exit 1 on blocking findings. --changed leaves out groups whose inputs did not change (docs, runbook, ci, suite, setup, flags, journeys, languages; lint covers the changed files and selected tests) and lists them with why; arch, gaming, scope, failbase and mutation always run
   scan [--json] [--all]   Find rules and journeys the project already has and save them as proposals in .guardrails/proposals.json (a local cache). Read-only: changes no tracked file
   proposals [--json] [--explain <id>] [--include-inferred]   Show what scan found, in plain words, with evidence and the exact confirm command
   confirm [--accept <ids|recommended>] [--reject <ids>] [--digest <hex>] [--by <name>]   Humans only: the one command that writes accepted proposals into guardrails.config.json
@@ -78,6 +79,8 @@ Commands
 
 Options
   --base <ref>         Diff mode against <ref> (default: origin/$GITHUB_BASE_REF on PRs)
+  --depth <d>          check, affected: dev (changes vs HEAD, partial check), merge (changes vs the base; all fail-safe rules) or release (everything: ignores --base, --changed and selection). Default: $GUARDRAILS_DEPTH, then the CI event (pull request = merge; schedule, manual run, tag or default-branch push = release)
+  --changed            check: skip groups whose inputs did not change (see check). Any global file (lockfile, package.json, tsconfig, test config, CI) that changed turns it off. Release depth ignores it
   --labels <a,b>       PR labels (default: $GUARDRAILS_LABELS)
   --clock-shift        Also run TEST-6 (suite with clock at +N years)
   --mutation           Also run TEST-8 (Stryker on mutation-tier files)
@@ -162,6 +165,18 @@ export async function main(): Promise<number> {
   const cwd = values.cwd ?? process.cwd();
   const base = values.base ?? (process.env.GITHUB_BASE_REF ? `origin/${process.env.GITHUB_BASE_REF}` : null);
   const labels = (values.labels ?? process.env.GUARDRAILS_LABELS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  // The depth flag, then GUARDRAILS_DEPTH, then the CI event. A typo is an error: it must not quietly narrow a run.
+  let picked: ReturnType<typeof resolveDepth> = null;
+  try {
+    let branch = 'main';
+    try { branch = loadConfig(cwd).baseBranch; } catch { /* a broken config is reported by the command itself */ }
+    if (cmd === 'check' || cmd === 'report' || cmd === 'affected') picked = resolveDepth(values.depth, process.env, branch);
+  } catch (error) { return usageError(error instanceof Error ? error.message : String(error), cmd); }
+  // A depth guessed from the CI event only matters to `check` when --changed asks for gating: today's plain check stays as it is.
+  const checkDepth = picked && !(picked.source === 'ci' && !values.changed) ? picked.depth : undefined;
+  // Depth and --changed shape only `check` and `report`. Every other caller of the runner (baseline, review) must see the whole repo:
+  // a group left out reports nothing, and the baseline ratchet would read its entries as fixed and delete them.
+  const gateOpts = { depth: checkDepth, changed: values.changed };
   const opts = { review: values.review, cwd, base, labels, clockShift: values['clock-shift'], mutation: values.mutation, knip: !values['no-knip'], only: values.only?.split(','), mutate: values.mutate?.split(','),
     failsOnBase: values['fails-on-base'], specs: (values.specs ?? process.env.GUARDRAILS_SPECS)?.split(',').map((x) => x.trim()).filter(Boolean) };
 
@@ -174,7 +189,14 @@ export async function main(): Promise<number> {
         console.error([`affected: ${values.verify} does not reproduce:`, ...diffs.map((d) => `  ${d}`)].join('\n'));
         return 1;
       }
-      const a = await affectedTests(cwd, cfg, base ?? `origin/${cfg.baseBranch}`);
+      // A depth guessed from the CI event is ignored here unless --changed asks for it, as in `check`: a plain `affected` selects as before.
+      const depth = checkDepth;
+      // dev is for a local working tree; on a CI checkout HEAD is the commit under test, so select against the base as merge does.
+      const devInCi = depth === 'dev' && process.env.GITHUB_ACTIONS === 'true';
+      // dev: the working tree against HEAD. release: no base and no selection, so every test runs.
+      const a = depth === 'release' ? releaseSelection(cwd, cfg) : await affectedTests(cwd, cfg, depth === 'dev' && !devInCi ? 'HEAD' : base ?? `origin/${cfg.baseBranch}`);
+      if (devInCi) console.error('dev depth is for a local working tree; in CI the selection is measured from the base');
+      else if (depth === 'dev' || depth === 'release') console.error(DEPTH_LABEL[depth]);
       const list = values.e2e ? a.e2e : a.tests;
       const proof = buildProof(a);
       if (values.proof) {
@@ -311,7 +333,7 @@ export async function main(): Promise<number> {
     case 'report': {
       const started = Date.now();
       const saved = cmd === 'report' && values.report;
-      const r: Report = saved ? JSON.parse(readFileSync(resolve(cwd, values.report as string), 'utf8')) as Report : await run(opts);
+      const r: Report = saved ? JSON.parse(readFileSync(resolve(cwd, values.report as string), 'utf8')) as Report : await run({ ...opts, ...gateOpts });
       if (!saved) await send(cmd, { command: cmd, counts: r.counts, durationMs: Date.now() - started }, { cwd });
       const fmt = values.format ?? (cmd === 'report' ? 'text' : 'text');
       console.log(fmt === 'json' ? toJson(r) : fmt === 'markdown' ? toMarkdown(r) : toText(r, { verbose: values.verbose }));

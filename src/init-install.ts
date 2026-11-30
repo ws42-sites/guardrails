@@ -54,43 +54,80 @@ function topLevelValue(t: string, key: string): number {
   return -1;
 }
 
-/** package.json text with the package added as an exact devDependency. Only the new text is inserted, so indentation, line endings and the rest of the file stay as the owner wrote them. null when it is already listed, the file is not a JSON object, or the splice would not parse. */
-export function withDevDependency(text: string, version: string): string | null {
+/**
+ * `entry` (already `"key": value` text) added to the top-level object `key`, creating it when absent. Only the new text
+ * is inserted, so indentation, line endings and the rest of the file stay as the owner wrote them. null when `key` is
+ * not an object.
+ */
+function addEntry(text: string, key: string, entry: string): string | null {
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const unit = /^([\t ]+)"/m.exec(text)?.[1] ?? '  ';
+  const after = (end: number) => text.slice(0, end).search(/\s*$/);
+  const at = topLevelValue(text, key);
+  if (at >= 0 && text[at] === '{') {
+    const close = closeOf(text, at);
+    const last = after(close);
+    const body = text.slice(at + 1, close);
+    if (!body.includes('\n')) return `${text.slice(0, last)}${body.trim() ? ', ' : ' '}${entry}${body.trim() ? '' : ' '}${text.slice(close)}`;
+    const lineStart = text.lastIndexOf('\n', at) + 1;
+    const keyIndent = /^[\t ]*/.exec(text.slice(lineStart))?.[0] ?? '';
+    return body.trim()
+      ? `${text.slice(0, last)},${eol}${keyIndent}${unit}${entry}${text.slice(last)}`
+      : `${text.slice(0, at + 1)}${eol}${keyIndent}${unit}${entry}${eol}${keyIndent}${text.slice(close)}`;
+  }
+  if (at >= 0) return null;
+  const close = closeOf(text, text.indexOf('{'));
+  const last = after(close);
+  const empty = text[last - 1] === '{';
+  return `${text.slice(0, last)}${empty ? '' : ','}${eol}${unit}${JSON.stringify(key)}: {${eol}${unit}${unit}${entry}${eol}${unit}}${text.slice(last)}`;
+}
+
+const parseObject = (text: string): Record<string, unknown> | null => {
   try {
     const parsed: unknown = JSON.parse(text.replace(/^\uFEFF/, ''));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const pkg = parsed as Record<string, unknown>;
-    if (pkg.name === PKG || ['dependencies', 'devDependencies', 'optionalDependencies'].some((k) => pkg[k] && typeof pkg[k] === 'object' && PKG in (pkg[k] as object))) return null;
-    const eol = text.includes('\r\n') ? '\r\n' : '\n';
-    const unit = /^([\t ]+)"/m.exec(text)?.[1] ?? '  ';
-    const entry = `${JSON.stringify(PKG)}: ${JSON.stringify(version)}`;
-    const after = (end: number) => text.slice(0, end).search(/\s*$/);
-    let next: string;
-    const dev = topLevelValue(text, 'devDependencies');
-    if (dev >= 0 && text[dev] === '{') {
-      const close = closeOf(text, dev);
-      const last = after(close);
-      const body = text.slice(dev + 1, close);
-      if (!body.includes('\n')) next = `${text.slice(0, last)}${body.trim() ? ', ' : ' '}${entry}${body.trim() ? '' : ' '}${text.slice(close)}`;
-      else {
-        const lineStart = text.lastIndexOf('\n', dev) + 1;
-        const keyIndent = /^[\t ]*/.exec(text.slice(lineStart))?.[0] ?? '';
-        next = body.trim()
-          ? `${text.slice(0, last)},${eol}${keyIndent}${unit}${entry}${text.slice(last)}`
-          : `${text.slice(0, dev + 1)}${eol}${keyIndent}${unit}${entry}${eol}${keyIndent}${text.slice(close)}`;
-      }
-    } else if (dev >= 0) return null;
-    else {
-      const close = closeOf(text, text.indexOf('{'));
-      const last = after(close);
-      const empty = text[last - 1] === '{';
-      next = `${text.slice(0, last)}${empty ? '' : ','}${eol}${unit}"devDependencies": {${eol}${unit}${unit}${entry}${eol}${unit}}${text.slice(last)}`;
-    }
-    const check = JSON.parse(next.replace(/^\uFEFF/, '')) as { devDependencies?: Record<string, string> };
-    return check.devDependencies?.[PKG] === version ? next : null;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
   } catch {
     return null;
   }
+};
+
+/** package.json text with the package added as an exact devDependency. null when it is already listed, the file is not a JSON object, or the splice would not parse. */
+export function withDevDependency(text: string, version: string): string | null {
+  const pkg = parseObject(text);
+  if (!pkg) return null;
+  if (pkg.name === PKG || ['dependencies', 'devDependencies', 'optionalDependencies'].some((k) => pkg[k] && typeof pkg[k] === 'object' && PKG in (pkg[k] as object))) return null;
+  const next = addEntry(text, 'devDependencies', `${JSON.stringify(PKG)}: ${JSON.stringify(version)}`);
+  const check = next === null ? null : (parseObject(next) as { devDependencies?: Record<string, string> } | null);
+  return next !== null && check?.devDependencies?.[PKG] === version ? next : null;
+}
+
+/** package.json text with one script added, or null when it is already there, `scripts` is not an object, or the splice would not parse. */
+export function withScript(text: string, name: string, command: string): string | null {
+  const pkg = parseObject(text);
+  if (!pkg || (pkg.scripts !== undefined && (typeof pkg.scripts !== 'object' || pkg.scripts === null || Array.isArray(pkg.scripts)))) return null;
+  if (pkg.scripts && name in (pkg.scripts as object)) return null;
+  const next = addEntry(text, 'scripts', `${JSON.stringify(name)}: ${JSON.stringify(command)}`);
+  const check = next === null ? null : (parseObject(next) as { scripts?: Record<string, string> } | null);
+  return next !== null && check?.scripts?.[name] === command ? next : null;
+}
+
+/** How each detected runner is started on a list of test files. */
+const RUN_COMMAND: Record<string, string> = { vitest: 'vitest run', jest: 'jest', mocha: 'mocha', node: 'node --test' };
+
+/** The `test:changed` script CI-1 looks for: run only the tests a change can reach, through the project's own runner. */
+export function testChangedCommand(runner: string | null): string | null {
+  return runner && RUN_COMMAND[runner] ? `guardrails affected --run ${JSON.stringify(RUN_COMMAND[runner])}` : null;
+}
+
+/** Add `test:changed` to package.json when it is missing and a runner was detected. Returns true when the file changed (or would, on a dry run). */
+export function ensureTestChanged(cwd: string, runner: string | null, dry: boolean): boolean {
+  const file = join(cwd, 'package.json');
+  const command = testChangedCommand(runner);
+  if (!command || !existsSync(file)) return false;
+  const next = withScript(readFileSync(file, 'utf8'), 'test:changed', command);
+  if (next === null) return false;
+  if (!dry) writeFileSync(file, next);
+  return true;
 }
 
 /** Declare the package in package.json. Returns true when the file changed (or would, on a dry run). */

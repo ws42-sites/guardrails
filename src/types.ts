@@ -57,4 +57,13 @@ export interface Report {
   counts: { block: number; warn: number; known: number };
   staleBaseline: number;
   journeys?: JourneyRow[];
+  /** Set when --depth or --changed shaped the run. `gated` is false when every group ran anyway; `note` says why. */
+  depth?: { depth: 'dev' | 'merge' | 'release'; label: string; gated: boolean; base: string | null; mergeBase?: string; note?: string; warn?: string };
+  /** True when a gated run left something out or narrowed lint: it is not a full pass, whatever `ok` says. */
+  partial?: boolean;
+  /** Groups left out because nothing they read changed, each with the reason. Only present when gating was asked for. */
+  skipped?: { group: string; reason: string }[];
+  ran?: string[];
+  /** Groups that ran on a subset of files (lint under --changed), so their findings are incomplete. */
+  narrowed?: string[];
 }

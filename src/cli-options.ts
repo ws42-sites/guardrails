@@ -1,7 +1,7 @@
 // The CLI's options. The agent hook reads the same table to tell an option's value from the sub-command, so the
 // two cannot drift apart. No imports: the hook loads this on every agent command.
 export const CLI_OPTIONS = {
-    out: { type: 'string' }, check: { type: 'boolean' }, 'base-url': { type: 'string' }, ids: { type: 'string' }, 'only-enforced': { type: 'boolean' },
+    out: { type: 'string' }, check: { type: 'boolean' }, 'base-url': { type: 'string' }, depth: { type: 'string' }, changed: { type: 'boolean' }, ids: { type: 'string' }, 'only-enforced': { type: 'boolean' },
     sitemap: { type: 'boolean' }, 'require-contact': { type: 'boolean' },
     base: { type: 'string' }, labels: { type: 'string' }, 'clock-shift': { type: 'boolean' }, mutation: { type: 'boolean' },
     'no-knip': { type: 'boolean' }, 'no-check': { type: 'boolean' }, only: { type: 'string' }, format: { type: 'string' }, cwd: { type: 'string' },

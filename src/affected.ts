@@ -24,21 +24,29 @@ export const SELECTOR_TIMEOUT_MS = 300_000;
 /** Files changed vs merge-base(base, HEAD), including uncommitted and untracked ones. */
 export function changedFiles(cwd: string, base: string): string[] {
   const mb = mergeBase(cwd, base);
-  const out = new Set(git(cwd, ['diff', '--name-only', '--no-renames', mb]).split('\n').filter((f) => f && !isAlwaysSkipped(f)));
-  for (const f of git(cwd, ['ls-files', '--others', '--exclude-standard']).split('\n').filter((f) => f && !isSkippedPath(f))) out.add(f);
+  // -z: git quotes a name holding a quote, backslash or tab, and the quoted text matches no extension or glob.
+  const out = new Set(git(cwd, ['diff', '--name-only', '-z', '--no-renames', mb]).split('\0').filter((f) => f && !isAlwaysSkipped(f)));
+  for (const f of git(cwd, ['ls-files', '-z', '--others', '--exclude-standard']).split('\0').filter((f) => f && !isSkippedPath(f))) out.add(f);
   return [...out];
 }
 
 const tryGit = (cwd: string, args: string[]): string | null => { try { return git(cwd, args).trim(); } catch { return null; } };
 
 /** The merge base is null when it cannot be trusted: no common ancestor, or a shallow clone that may hide it. */
-function readInputs(cwd: string, cfg: GuardrailsConfig, base: string): SelectionInputs {
+export function readInputs(cwd: string, cfg: GuardrailsConfig, base: string): SelectionInputs {
   const shallow = tryGit(cwd, ['rev-parse', '--is-shallow-repository']) === 'true';
   return {
     base, head: tryGit(cwd, ['rev-parse', 'HEAD']), mergeBase: shallow ? null : tryGit(cwd, ['merge-base', base, 'HEAD']) || null,
     configSha256: createHash('sha256').update(stableJson(cfg)).digest('hex'),
   };
 }
+
+/** Release depth: no base, no --changed, no selection. Every test runs, and the proof says why. */
+export function releaseSelection(cwd: string, cfg: GuardrailsConfig): Affected {
+  const inputs: SelectionInputs = { ...readInputs(cwd, cfg, RELEASE_BASE), mergeBase: null };
+  return everything(cwd, cfg, inputs, [], [], 'RELEASE_DEPTH', 'release depth ignores the base and runs every test');
+}
+export const RELEASE_BASE = '(release)';
 
 const RANK: Record<EdgeKind, number> = { changed: 0, import: 1, mention: 2, package: 3, journey: 4 };
 

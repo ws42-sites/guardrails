@@ -4,7 +4,9 @@ import { readBaseline, key } from './baseline.js';
 import { RULES, ruleInfo } from './rules.js';
 import type { CheckContext, CheckOutput, Finding, JourneyRow, Metric, Mode, Report, Violation } from './types.js';
 import { configFromSources } from './config-md.js';
-import { listFiles, mergeBase, showAt, violation } from './util.js';
+import { git, isSafeRef, listFiles, mergeBase, showAt, violation } from './util.js';
+import { DEPTH_LABEL, type Depth } from './depth.js';
+import { planChanged, type ChangedPlan } from './changed.js';
 import { checkDocs } from './checks/docs.js';
 import { checkSetup } from './checks/setup.js';
 import { checkTests } from './checks/tests.js';
@@ -39,6 +41,31 @@ export interface RunOptions {
   failsOnBase?: boolean;
   /** Spec IDs this task implements (SCOPE-1). Default: IDs in the changed tests. */
   specs?: string[];
+  /** --depth: dev (changes against HEAD), merge (against the base), release (everything, ignoring base and changed). */
+  depth?: Depth;
+  /** --changed: leave out groups whose inputs did not change. Needs a base; release depth ignores it. */
+  changed?: boolean;
+  /** The environment the depth rules read (CI detection). Defaults to process.env; tests pass {} to stay independent of the machine. */
+  env?: NodeJS.ProcessEnv;
+}
+
+const resolves = (cwd: string, ref: string): boolean => { if (!isSafeRef(ref)) return false; try { git(cwd, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]); return true; } catch { return false; } };
+
+/**
+ * The base a depth diffs against: HEAD for dev, the given or default base for a gated merge run. Release keeps a base
+ * that was given: it adds groups and tests, and must never switch off a rule that reads the diff (TEST-7, SUITE-6, DOC-2...).
+ * It only ignores the base for gating and selection.
+ */
+function baseFor(opts: RunOptions, baseBranch: string, env: NodeJS.ProcessEnv): { base: string | null; gate: boolean; note?: string } {
+  if (opts.depth === 'release') return { base: opts.base ?? null, gate: false };
+  const gate = opts.depth === 'dev' || !!opts.changed;
+  // Dev compares with HEAD, which on a CI checkout is the commit under test: nothing would look changed. Run everything there.
+  if (opts.depth === 'dev' && env.GITHUB_ACTIONS === 'true') return { base: opts.base ?? null, gate: false, note: 'dev depth is for a local working tree; in CI every group runs (use merge depth to gate a pull request)' };
+  if (opts.depth === 'dev') return resolves(opts.cwd, 'HEAD') ? { base: 'HEAD', gate } : { base: null, gate: false, note: 'there is no commit to compare with, so every group runs' };
+  if (opts.base && gate && !resolves(opts.cwd, opts.base)) throw new Error(`the base "${opts.base}" was not found, so --changed cannot tell what changed. Fetch it, or pass a base that exists (--base).`);
+  if (opts.base || !gate) return { base: opts.base ?? null, gate };
+  const fallback = `origin/${baseBranch}`;
+  return resolves(opts.cwd, fallback) ? { base: fallback, gate } : { base: null, gate: false, note: `the base ${fallback} was not found (pass --base), so every group runs` };
 }
 
 /** Rules a baseline may contain. Diff-only rules and runtime rules are never baselined. */
@@ -92,17 +119,28 @@ function guarded(name: string, fn: () => CheckOutput): CheckOutput {
   }
 }
 
-export async function collect(opts: RunOptions): Promise<{ ctx: CheckContext; violations: Violation[]; metrics: Metric[]; journeys?: JourneyRow[] }> {
+export interface Collected { ctx: CheckContext; violations: Violation[]; metrics: Metric[]; journeys?: JourneyRow[]; plan?: ChangedPlan; ran: string[]; gateNote?: string }
+
+export async function collect(opts: RunOptions): Promise<Collected> {
   const config = loadConfig(opts.cwd);
+  const env = opts.env ?? process.env;
+  const picked = baseFor(opts, config.baseBranch, env);
+  const plan = picked.gate && picked.base ? await planChanged(opts.cwd, config, picked.base, env, opts.depth === 'dev') : undefined;
   const ctx: CheckContext = {
     cwd: opts.cwd,
     config,
-    base: opts.base ?? null,
+    base: picked.base,
     labels: opts.labels ?? [],
     options: { clockShift: !!opts.clockShift, mutation: !!opts.mutation, knip: opts.knip !== false, mutate: opts.mutate, failsOnBase: !!opts.failsOnBase, specs: opts.specs },
   };
   const files = listFiles(opts.cwd);
-  const want = (g: string) => !opts.only || opts.only.includes(g);
+  const ran: string[] = [];
+  const left = new Set(plan?.active ? plan.skipped.map((s) => s.group) : []);
+  const want = (g: string) => {
+    const yes = (!opts.only || opts.only.includes(g)) && !left.has(g);
+    if (yes) ran.push(g);
+    return yes;
+  };
   const outs = [];
   if (want('docs')) outs.push(checkDocs(ctx, files));
   if (want('runbook')) outs.push(checkRunbook(ctx, files));
@@ -110,7 +148,7 @@ export async function collect(opts: RunOptions): Promise<{ ctx: CheckContext; vi
   if (want('suite')) outs.push(checkSuite(ctx, files));
   if (want('setup')) outs.push(checkSetup(ctx, files));
   if (want('tests')) outs.push(checkTests(ctx, files));
-  if (want('lint')) outs.push(await checkLint(ctx, files));
+  if (want('lint')) outs.push(await checkLint(ctx, plan?.active && plan.lintFiles ? plan.lintFiles : files));
   if (want('arch')) outs.push(await checkArch(ctx, files), checkDuplication(ctx, files), checkAssets(ctx, files));
   if (want('gaming')) outs.push(checkGaming(ctx, files));
   if (want('flags')) outs.push(checkFlags(ctx));
@@ -121,7 +159,7 @@ export async function collect(opts: RunOptions): Promise<{ ctx: CheckContext; vi
   if (want('mutation') && ctx.options.mutation) outs.push(guarded('mutation', () => checkMutation(ctx)));
   if (want('languages')) outs.push(checkLanguages(ctx, files));
   const metrics = outs.flatMap((o) => o.metrics ?? []);
-  return { ctx, violations: [...outs.flatMap((o) => o.violations), ...checkerErrors(config, metrics)], metrics, journeys: outs.find((o) => o.journeys)?.journeys };
+  return { ctx, violations: [...outs.flatMap((o) => o.violations), ...checkerErrors(config, metrics)], metrics, journeys: outs.find((o) => o.journeys)?.journeys, plan, ran, gateNote: picked.note };
 }
 
 export async function run(opts: RunOptions): Promise<Report> {
@@ -133,7 +171,7 @@ export async function run(opts: RunOptions): Promise<Report> {
     const f: Finding = { ...violation('CFG-1', 'guardrails.config.json', e.message, 'cfg'), mode: 'block', known: false };
     return { ok: false, base: opts.base ?? null, findings: [f], metrics: [], counts: { block: 1, warn: 0, known: 0 }, staleBaseline: 0 };
   }
-  const { ctx, violations, metrics, journeys } = collected;
+  const { ctx, violations, metrics, journeys, plan, ran, gateNote } = collected;
   if (ctx.config.review.enabled && opts.review && (!opts.only || opts.only.includes('review'))) {
     violations.push(...reviewViolations(await review(ctx.cwd, ctx.config, { base: ctx.base, testOutput: violations })));
   }
@@ -149,12 +187,28 @@ export async function run(opts: RunOptions): Promise<Report> {
     seen.add(k);
     findings.push({ ...v, mode, known: BASELINEABLE.has(v.rule) && known.has(k) });
   }
-  const staleBaseline = opts.only ? 0 : baseline.entries.filter((e) => !seen.has(key(e))).length;
+  // A group left out reported nothing, so its baseline entries would all look fixed.
+  const staleBaseline = opts.only || plan?.active ? 0 : baseline.entries.filter((e) => !seen.has(key(e))).length;
   const counts = {
     block: findings.filter((f) => f.mode === 'block' && !f.known).length,
     warn: findings.filter((f) => f.mode === 'warn' && !f.known).length,
     known: findings.filter((f) => f.known).length,
   };
   if (ctx.config.feedback.enabled) (await import('./feedback.js')).appendFailures(ctx.cwd, ctx.config, { findings });
-  return { ok: counts.block === 0, base: ctx.base, findings, metrics, counts, staleBaseline, ...(journeys?.length ? { journeys } : {}) };
+  const shaped = opts.depth === 'dev' || opts.depth === 'release' || !!opts.changed;
+  const name = opts.depth ?? 'merge';
+  const note = plan?.note ?? gateNote;
+  const gating = opts.depth !== 'release' && (opts.depth === 'dev' || !!opts.changed);
+  // A partial run cannot show findings a full run would, so it must not read as a plain pass.
+  const partial = !!plan?.active && (plan.skipped.length > 0 || plan.lintFiles !== null);
+  // Only groups that really ran: failbase, clock and mutation are opt-in and want() does not know that.
+  const off = new Set([...(ctx.options.failsOnBase ? [] : ['failbase']), ...(ctx.options.clockShift ? [] : ['clock']), ...(ctx.options.mutation ? [] : ['mutation'])]);
+  return {
+    ok: counts.block === 0, base: ctx.base, findings, metrics, counts, staleBaseline, ...(journeys?.length ? { journeys } : {}),
+    ...(shaped ? { depth: { depth: name, label: DEPTH_LABEL[name], gated: !!plan?.active, base: ctx.base, ...(plan?.mergeBase ? { mergeBase: plan.mergeBase } : {}), ...(note ? { note } : {}), ...(plan?.warn ? { warn: plan.warn } : {}) } } : {}),
+    ...(partial ? { partial: true } : {}),
+    // Lint that ran on a subset is not "skipped", but it is not complete either: name it.
+    ...(plan?.active && plan.lintFiles?.length ? { narrowed: ['lint'] } : {}),
+    ...(gating ? { skipped: plan?.active ? plan.skipped : [], ran: [...new Set(ran.filter((g) => !off.has(g)))] } : {}),
+  };
 }
