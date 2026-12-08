@@ -38,6 +38,7 @@ Version: 0.7.0 · Date: 2026-11-21
 - ARCH-3 skips knip when there is no package.json or no entry file to start from, instead of reporting a crash.
 
 ### Fixed
+- `TEST-11` finds `it.each` results whose filled-in value holds a newline (a file body, say). Before, such a passing test was reported as failing on the branch.
 - `init` adds `@ws42ca/guardrails` to `devDependencies` (pinned to the running version) when it can edit `package.json`, otherwise it prints the add command. It prints the install command first (`Next: ...`, then the scoped `npx -p @ws42ca/guardrails guardrails scan`). `doctor` and the init summary list the install command first (`Not ready: ...` when the checks pass, `To finish: ...` when other findings also block) until the package is installed. Yarn Plug'n'Play counts as not installed.
 - Hooks, MCP and CI call the local install (`node .../dist/cli.js`, or `npx --no-install -p @ws42ca/guardrails guardrails ...`) instead of the unscoped `npx guardrails`, which could run a foreign package. The Claude hook walks up from `CLAUDE_PROJECT_DIR` and blocks the call (exit 2) if the package is missing. The Gemini, Codex and Antigravity hooks use `npx --no-install -p @ws42ca/guardrails`, and whether a failed hook blocks depends on that agent. Re-running `init` replaces the old entries.
 - The Claude hook matcher now includes PowerShell and NotebookEdit.
