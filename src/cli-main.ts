@@ -1,4 +1,4 @@
-import { resolve } from 'node:path';
+import { relative, resolve } from 'node:path';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { checkLinks } from './links.js';
 import { parseArgs } from 'node:util';
@@ -34,6 +34,8 @@ import { importJourneys } from './journeys-import.js';
 import { journeyMatrix } from './checks/journeys.js';
 import { listFiles } from './util.js';
 import { runConfirm, runProposals, runScan } from './scan/cli.js';
+import { buildNightly, isOutside, NightlyError, readNightly, resolveSha } from './nightly.js';
+import { applyMisses, findMisses, loadProofs, readLearnedEdges, readMisses, readRatchetFile, writeRatchetFile } from './misses.js';
 
 const HELP = `guardrails <command> [options]
 
@@ -44,6 +46,8 @@ Commands
   smoke --url <u> [--sitemap] [paths]   Read-only GET of each path (default /); fails on a status >= 400. SMOKE_URL overrides --url
   secrets-check --require A,B -- <list cmd>   Fails unless every name appears in the provider's list output (never printed)
   affected [--base ref] [--depth dev|merge|release] [--e2e] [--run "<cmd>"] [--json] [--explain] [--proof <path>] [--verify <proof.json>]   Tests affected by the change (dependency graph); --run appends them to <cmd>, all of them when a global file changed or the change cannot be traced. --json prints guardrails.selection/1; --explain says why each test runs; --proof writes the JSON to a file; --verify recomputes a proof and exits 1 on any difference
+  nightly record --results <file>... [--out <path>] [--sha <sha>]   Read test results (Vitest or Jest JSON, or JUnit XML from pytest, go-junit-report, cargo-nextest, jest-junit) and write guardrails.nightly/1: the commit, the time, whether the run was green, and which test files failed. Default --out guardrails.nightly.json. Malformed input exits 1 and writes nothing; over 50 MB or 200000 cases the record is marked partial and not green
+  misses --nightly <nightly.json> --proofs <dir or file>... [--record]   Failed nightly test files that an earlier selection proof left out (a selection miss). --record (CI or a person, never an agent) adds them to the misses file and learns edges from them (ci.misses); both files only grow
   check-tests [--update-baseline] [--format text|json|markdown]   Test-suite audit (SUITE-1..6): banned patterns, 300-line cap, fixed sleeps, real clock in asserts, duplicate families, test/product ratio. Exit 1 on regressions vs the baseline
   shard --shard i/n [--e2e] [--glob g] [--run "<cmd>"]   Test files for shard i of n, balanced by size; --run appends them to <cmd>
   init runbook         Scaffold RUNBOOK.md, stub deploy/deploy:preview/rollback/smoke/secrets:check scripts, enable RUN-1..4
@@ -94,6 +98,12 @@ Options
   --owner <@handle>    init: CODEOWNERS owner
   --preset <name>      init: site scaffold or starter journey drafts (small-business)
   --json               scan, proposals, affected: machine-readable output
+  --results <file>     nightly record: a test report to read; repeat or list several
+  --nightly <file>     misses: the guardrails.nightly/1 file to check. affected (merge depth): the last nightly; without a fresh green one everything runs. Keep it outside the checkout (a CI artifact folder)
+  --previous <file>    misses: the nightly before this one; proofs it already covered are skipped
+  --proofs <path>      misses: a folder or file of selection proofs; repeat or list several
+  --record             misses: write the misses and learned edges (humans and CI only)
+  --sha <sha>          nightly record: the commit the run tested (default HEAD)
   --proof <path>       affected: write the selection proof (JSON) to a file
   --verify <file>      affected: recompute a selection proof; exit 1 on any difference
   --all                scan: include proposals a person rejected before
@@ -110,7 +120,7 @@ Options
 const COMMANDS = [...new Set(HELP.split('Options')[0].split('\n').flatMap((line) => /^  ([a-z][a-z-]*)\s/.exec(line)?.[1] ?? []))];
 const SUBCOMMANDS: Record<string, string[]> = {
   init: ['runbook'], provenance: ['record', 'verify'], ledger: ['add', 'import'], feedback: ['draft'],
-  telemetry: ['status'], labels: ['plan'], journeys: ['generate-tests', 'scaffold', 'run', 'list', 'draft', 'import', 'approve'],
+  telemetry: ['status'], nightly: ['record'], labels: ['plan'], journeys: ['generate-tests', 'scaffold', 'run', 'list', 'draft', 'import', 'approve'],
 };
 
 // Every group runner.ts can select, plus the optional reviewer.
@@ -154,11 +164,11 @@ export async function main(): Promise<number> {
   if (cmd && !COMMANDS.includes(cmd)) return usageError(`Unknown command: ${cmd}.`);
   if (!cmd || values.help) { console.log(cmd ? commandHelp(cmd, SUBCOMMANDS[cmd]?.includes(arg) ? arg : undefined) : HELP); return 0; }
   if (cmd !== 'labels' && SUBCOMMANDS[cmd] && arg && !SUBCOMMANDS[cmd].includes(arg)) return usageError(`Unknown ${cmd} subcommand: ${arg}.`, cmd);
-  const variadic = ['smoke', 'secrets-check', 'flag', 'ledger', 'journeys', 'labels'];
+  const variadic = ['nightly', 'misses', 'smoke', 'secrets-check', 'flag', 'ledger', 'journeys', 'labels'];
   if (!variadic.includes(cmd) && rest.length) return usageError(`Unexpected argument: ${rest[0]}.`, cmd);
   const noArguments = ['doctor', 'affected', 'check-tests', 'shard', 'check', 'report', 'review', 'scan', 'proposals', 'confirm', 'baseline', 'specs', 'evaluate', 'mutants', 'hook-guard', 'holdout'];
   if (noArguments.includes(cmd) && arg) return usageError(`Unexpected argument: ${arg}.`, cmd);
-  if (['provenance', 'ledger', 'feedback', 'telemetry'].includes(cmd) && !arg) return usageError(`${cmd}: a subcommand is required.`, cmd);
+  if (['provenance', 'ledger', 'feedback', 'telemetry', 'nightly'].includes(cmd) && !arg) return usageError(`${cmd}: a subcommand is required.`, cmd);
   // A typo in --only would otherwise skip every group and report PASS, so a required gate could run nothing.
   const unknownOnly = values.only?.split(',').map((g) => g.trim()).find((g) => !ONLY_GROUPS.includes(g));
   if (unknownOnly !== undefined) return usageError(`Unknown --only group: "${unknownOnly}". Known groups: ${ONLY_GROUPS.join(', ')}.`, cmd);
@@ -184,7 +194,7 @@ export async function main(): Promise<number> {
     case 'affected': {
       const cfg = loadConfig(cwd);
       if (values.verify) {
-        const diffs = await verifyProof(cwd, cfg, values.verify);
+        const diffs = await verifyProof(cwd, cfg, values.verify, { nightly: values.nightly });
         if (!diffs.length) { console.log(`affected: ${values.verify} reproduces`); return 0; }
         console.error([`affected: ${values.verify} does not reproduce:`, ...diffs.map((d) => `  ${d}`)].join('\n'));
         return 1;
@@ -194,7 +204,12 @@ export async function main(): Promise<number> {
       // dev is for a local working tree; on a CI checkout HEAD is the commit under test, so select against the base as merge does.
       const devInCi = depth === 'dev' && process.env.GITHUB_ACTIONS === 'true';
       // dev: the working tree against HEAD. release: no base and no selection, so every test runs.
-      const a = depth === 'release' ? releaseSelection(cwd, cfg) : await affectedTests(cwd, cfg, depth === 'dev' && !devInCi ? 'HEAD' : base ?? `origin/${cfg.baseBranch}`);
+      // Merge depth: the last nightly must vouch for the base, or everything runs. The CLI always uses the real clock:
+      // no override exists, so nothing can make an old nightly look fresh. Tests inject `now` through affectedTests.
+      const now = new Date();
+      if (values.nightly && depth !== 'merge') console.error('affected: --nightly is only used at merge depth');
+      const a = depth === 'release' ? releaseSelection(cwd, cfg)
+        : await affectedTests(cwd, cfg, depth === 'dev' && !devInCi ? 'HEAD' : base ?? `origin/${cfg.baseBranch}`, depth === 'merge' ? { merge: { nightly: values.nightly, now } } : {});
       if (devInCi) console.error('dev depth is for a local working tree; in CI the selection is measured from the base');
       else if (depth === 'dev' || depth === 'release') console.error(DEPTH_LABEL[depth]);
       const list = values.e2e ? a.e2e : a.tests;
@@ -205,6 +220,7 @@ export async function main(): Promise<number> {
         writeFileSync(resolve(cwd, values.proof), `${JSON.stringify(proof, null, 2)}\n`);
       }
       console.error(a.all ? `affected: all (${a.reason})` : `affected: ${a.changed.length} changed file(s) -> ${list.length} test file(s)`);
+      if (a.merge?.missesLast30Days != null) console.error(`Selection misses in the last 30 days: ${a.merge.missesLast30Days}`);
       // With --run, stdout belongs to the runner, so the report goes to stderr.
       const say = values.run ? console.error : console.log;
       if (values.json) say(JSON.stringify(proof, null, 2));
@@ -215,6 +231,60 @@ export async function main(): Promise<number> {
       // Stream the runner's output: suites can print more than a pipe flushes before exit.
       const r = spawnSync(`${values.run} ${list.map((f) => JSON.stringify(f)).join(' ')}`, { cwd, shell: true, stdio: 'inherit' });
       return r.status ?? 1;
+    }
+    case 'nightly': {
+      const inputs = [...(values.results ?? []), ...(arg === 'record' ? rest : [])];
+      // The status is a CI artifact. Written inside the checkout it could be committed, and the next pull request would trust it.
+      if (!values.out) return usageError('nightly record: --out <path> is required. Write it outside the checkout (a CI artifact folder).', cmd);
+      if (!isOutside(relative(resolve(cwd), resolve(cwd, values.out)).replace(/\\/g, '/'))) return usageError(`nightly record: --out ${values.out} is inside the repository. Write it outside the checkout (a CI artifact folder).`, cmd);
+      const refused = lockedOut(cwd, values.out, 'nightly record');
+      if (refused !== null) return refused;
+      try { assertHuman(process.env, 'guardrails nightly record'); } catch (error) { console.error(`nightly record: ${error instanceof Error ? error.message : String(error)}`); return 1; }
+      try {
+        const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
+        const n = buildNightly({ cwd, inputs, sha: resolveSha(cwd, values.sha), now: new Date() }, pkg.version);
+        writeFileSync(resolve(cwd, values.out), `${JSON.stringify(n, null, 2)}
+`);
+        console.log(`nightly: ${n.green ? 'green' : 'not green'}${n.partial ? ' (partial: a size cap was hit)' : ''}, ${n.counts.files} test file(s), ${n.failing.length} failing, recorded at ${n.sha.slice(0, 12)}`);
+        return 0;
+      } catch (error) {
+        if (!(error instanceof NightlyError)) throw error;
+        console.error(`nightly record: ${error.message}`);
+        return 1;
+      }
+    }
+    case 'misses': {
+      if (!values.nightly || !values.proofs?.length) return usageError('misses: --nightly <file> and --proofs <dir or file> are required.', cmd);
+      const cfg = loadConfig(cwd);
+      try {
+        // Only CI or a person records misses: an agent that could would also be able to hide them.
+        if (values.record) assertHuman(process.env, 'guardrails misses --record');
+        const nightly = readNightly(readFileSync(resolve(cwd, values.nightly), 'utf8'));
+        if (!nightly) { console.error(`misses: ${values.nightly} is not a valid guardrails.nightly/1 file`); return 1; }
+        const { proofs, ignored } = loadProofs(cwd, [...values.proofs, ...(arg ? [arg] : []), ...rest]);
+        const previous = values.previous ? readNightly(readFileSync(resolve(cwd, values.previous), 'utf8')) : null;
+        if (values.previous && !previous) { console.error(`misses: ${values.previous} is not a valid guardrails.nightly/1 file`); return 1; }
+        const stats = { notMergeDepth: 0, outsideHistory: 0, alreadyCovered: 0 };
+        const found = findMisses(cwd, nightly, proofs, { previous, stats });
+        // A squash or rebase merge makes new commits, so those proofs cannot be tied to the nightly: say so rather than count zero.
+        if (stats.outsideHistory) console.error(`misses: ${stats.outsideHistory} proof(s) are for commits that are not in the nightly's history (a squash or rebase merge does this), so any miss they hide cannot be found`);
+        if (stats.notMergeDepth) console.error(`misses: ${stats.notMergeDepth} proof(s) were not merge-depth selections and were not counted`);
+        if (ignored) console.error(`misses: ${ignored} file(s) were not valid selection proofs and were ignored`);
+        if (!found.length) console.log(`misses: none (${nightly.failing.length} failing test file(s), ${proofs.length} proof(s) checked)`);
+        for (const m of found) console.log(`miss: ${m.test} failed in the nightly; the selection for ${m.head.slice(0, 12)} skipped it (${m.changed.length} changed file(s): ${m.changed.slice(0, 5).join(', ')}${m.changed.length > 5 ? ', ...' : ''})`);
+        if (!values.record || !found.length) return 0;
+        const { file: mf, learnedEdges: lf, runAllDays } = cfg.ci.misses;
+        const ledger = readRatchetFile(cwd, mf, readMisses);
+        const learned = readRatchetFile(cwd, lf, readLearnedEdges);
+        const next = applyMisses(cwd, ledger, learned, found, runAllDays);
+        writeRatchetFile(cwd, mf, next.ledger);
+        writeRatchetFile(cwd, lf, next.learned);
+        console.log(`misses: recorded ${next.added} new miss(es) in ${mf}; ${next.learned.edges.length} learned edge(s), ${next.learned.runAll.length} run-everything window(s) in ${lf}`);
+        return 0;
+      } catch (error) {
+        console.error(`misses: ${error instanceof Error ? error.message : String(error)}`);
+        return 1;
+      }
     }
     case 'check-tests': {
       const cfg = loadConfig(cwd);

@@ -11,5 +11,5 @@ export const CLI_OPTIONS = {
     'fails-on-base': { type: 'boolean' }, specs: { type: 'string' }, agent: { type: 'string' }, dir: { type: 'string' },
     preset: { type: 'string' }, by: { type: 'string' }, 'dry-run': { type: 'boolean' }, llm: { type: 'boolean' }, url: { type: 'string' }, require: { type: 'string' }, e2e: { type: 'boolean' }, run: { type: 'string' }, 'update-baseline': { type: 'boolean' }, shard: { type: 'string' }, glob: { type: 'string' },
     review: { type: 'boolean' }, report: { type: 'string' }, tested: { type: 'string' }, head: { type: 'string' }, overrides: { type: 'string' }, since: { type: 'string' }, pr: { type: 'string' }, issue: { type: 'string' }, rule: { type: 'string' }, label: { type: 'string' }, reason: { type: 'string' },
-    events: { type: 'string' }, comments: { type: 'string' }, cache: { type: 'string' }, failures: { type: 'string' }, 'agent-name': { type: 'string' },
+    events: { type: 'string' }, results: { type: 'string', multiple: true }, proofs: { type: 'string', multiple: true }, nightly: { type: 'string' }, previous: { type: 'string' }, record: { type: 'boolean' }, sha: { type: 'string' }, comments: { type: 'string' }, cache: { type: 'string' }, failures: { type: 'string' }, 'agent-name': { type: 'string' },
 } as const;

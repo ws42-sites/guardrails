@@ -1,0 +1,5 @@
+{"numTotalTests":4,"testResults":[
+ {"name":"/ROOT/src/core/a.test.ts","status":"passed","assertionResults":[{"status":"passed","title":"x"},{"status":"passed","title":"y"}]},
+ {"name":"/ROOT/src/lib/b.test.ts","status":"failed","assertionResults":[{"status":"passed","title":"x"},{"status":"failed","title":"y"}]},
+ {"name":"/ROOT/src/lib/c.test.ts","status":"passed","assertionResults":[{"status":"pending","title":"later"}]}
+]}

@@ -1344,6 +1344,40 @@
               "additionalProperties": false,
               "default": {}
             },
+            "nightly": {
+              "type": "object",
+              "properties": {
+                "maxAgeDays": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "default": 2
+                }
+              },
+              "additionalProperties": false,
+              "default": {}
+            },
+            "misses": {
+              "type": "object",
+              "properties": {
+                "file": {
+                  "type": "string",
+                  "minLength": 1,
+                  "default": ".guardrails/misses.json"
+                },
+                "learnedEdges": {
+                  "type": "string",
+                  "minLength": 1,
+                  "default": ".guardrails/learned-edges.json"
+                },
+                "runAllDays": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "default": 7
+                }
+              },
+              "additionalProperties": false,
+              "default": {}
+            },
             "na": {
               "type": "object",
               "properties": {

@@ -6,16 +6,19 @@ import { git, isAlwaysSkipped, isE2eFile, isSafeRef, isSkippedPath, isTestFile, 
 import { classify, ownerDir, stableJson, type FileClass, type ReasonCode } from './affected-rules.js';
 import { importGraph } from './affected-graph.js';
 import { dynamicPrefixes } from './affected-dynamic.js';
+import { mergeContext, type MergeInfo, type MergeOptions } from './affected-nightly.js';
 
 export type { ReasonCode, FileClass } from './affected-rules.js';
 /** How a test was tied to the change. "mention" is a name match, not a proven import. */
-export type EdgeKind = 'changed' | 'import' | 'mention' | 'package' | 'journey';
+export type EdgeKind = 'changed' | 'import' | 'mention' | 'package' | 'journey' | 'nightly-failure' | 'learned';
 export interface Edge { test: string; kind: EdgeKind; path: string }
 export interface ClassifiedFile { path: string; class: FileClass; deleted: boolean }
 export interface SelectionInputs { base: string; mergeBase: string | null; head: string | null; configSha256: string }
 export interface Affected {
   all: boolean; reason?: string; code?: ReasonCode; changed: string[]; tests: string[]; e2e: string[];
   edges: Edge[]; files: ClassifiedFile[]; inputs: SelectionInputs; totals: { tests: number; e2e: number };
+  /** Merge depth only: the nightly, the time and the learned edges this selection used. */
+  merge?: MergeInfo;
 }
 
 /** A selector that hangs must not hang CI: after this long it gives up and runs everything. */
@@ -48,24 +51,27 @@ export function releaseSelection(cwd: string, cfg: GuardrailsConfig): Affected {
 }
 export const RELEASE_BASE = '(release)';
 
-const RANK: Record<EdgeKind, number> = { changed: 0, import: 1, mention: 2, package: 3, journey: 4 };
+const RANK: Record<EdgeKind, number> = { changed: 0, import: 1, mention: 2, package: 3, journey: 4, learned: 5, 'nightly-failure': 6 };
 
 /**
  * Tests affected by a change. Checked in order, first hit wins, and every "all" carries a reason code:
- * BASE_UNRESOLVED, GLOBAL_FILE, UNRESOLVED_IMPORT, DELETED_SOURCE, NO_OWNER, EMPTY_SELECTION, ABOVE_THRESHOLD, SELECTOR_ERROR.
+ * BASE_UNRESOLVED, GLOBAL_FILE, NIGHTLY_STALE and MISS_RATCHET (merge depth, with `opts.merge`), UNRESOLVED_IMPORT, DELETED_SOURCE,
+ * NO_OWNER, EMPTY_SELECTION, ABOVE_THRESHOLD, SELECTOR_ERROR.
  * `ignore` drops repo-relative paths from the change set (a proof file that was saved inside the repo).
  * A test is selected when it, or anything it imports (via dependency-cruiser), changed; when its source names a
  * changed file (a labelled "mention", weaker than an import); or, for a data file, when it sits in the same package folder.
  */
-export async function affectedTests(cwd: string, cfg: GuardrailsConfig, base: string, opts: { timeoutMs?: number; ignore?: string[] } = {}): Promise<Affected> {
+export async function affectedTests(cwd: string, cfg: GuardrailsConfig, base: string, opts: { timeoutMs?: number; ignore?: string[]; merge?: MergeOptions } = {}): Promise<Affected> {
   if (!isSafeRef(base)) throw new Error(`invalid base ref "${base}": it must not be empty or start with "-"`);
   const inputs = readInputs(cwd, cfg, base);
+  const info: MergeInfo | undefined = opts.merge ? { now: opts.merge.now.toISOString(), nightly: null, learned: [], missesLast30Days: null } : undefined;
+  const withInfo = (a: Affected): Affected => (info ? { ...a, merge: info } : a);
   let timer: NodeJS.Timeout | undefined;
   try {
     const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('selection timed out')), opts.timeoutMs ?? SELECTOR_TIMEOUT_MS); timer.unref(); });
-    return await Promise.race([select(cwd, cfg, inputs, new Set(opts.ignore ?? [])), timeout]);
+    return withInfo(await Promise.race([select(cwd, cfg, inputs, new Set(opts.ignore ?? []), opts.merge && info ? { opts: opts.merge, info } : undefined), timeout]));
   } catch (e) {
-    return everything(cwd, cfg, inputs, [], [], 'SELECTOR_ERROR', `the selector failed (${e instanceof Error ? e.message : String(e)})`);
+    return withInfo(everything(cwd, cfg, inputs, [], [], 'SELECTOR_ERROR', `the selector failed (${e instanceof Error ? e.message : String(e)})`));
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -87,7 +93,7 @@ const isSymlink = (cwd: string, f: string): boolean => { try { return lstatSync(
 
 const GRAPH_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts)$/;
 
-async function select(cwd: string, cfg: GuardrailsConfig, inputs: SelectionInputs, ignore: Set<string>): Promise<Affected> {
+async function select(cwd: string, cfg: GuardrailsConfig, inputs: SelectionInputs, ignore: Set<string>, merge?: { opts: MergeOptions; info: MergeInfo }): Promise<Affected> {
   if (!inputs.mergeBase) return everything(cwd, cfg, inputs, [], [], 'BASE_UNRESOLVED', `no merge base with ${inputs.base} (missing ref or shallow clone)`);
   const changed = changedFiles(cwd, inputs.mergeBase).filter((f) => !ignore.has(f));
   const { tests, e2e: e2eFiles } = suites(cwd, cfg);
@@ -103,8 +109,27 @@ async function select(cwd: string, cfg: GuardrailsConfig, inputs: SelectionInput
 
   const global = files.find((f) => f.class === 'global');
   if (global) return all('GLOBAL_FILE', `${global.path} changed`);
+
+  // Merge depth: the last nightly must vouch for the base, its failing tests always run, and past misses add edges.
+  const extra: Edge[] = [];
+  if (merge) {
+    const suite = new Set([...tests, ...e2eFiles]);
+    const ctx = mergeContext(cwd, cfg, merge.opts, inputs.mergeBase, changed, [...suite], merge.info);
+    if (!ctx.ok) return all(ctx.code, ctx.reason);
+    // A failing nightly test that is not in this suite (deleted, renamed, or named in a way that maps to no file) cannot be
+    // run, so it must not quietly drop out: run everything instead.
+    const lost = ctx.failing.find((t) => !suite.has(t));
+    if (lost) return all('NIGHTLY_STALE', `${lost} failed in the last nightly but is not a test file in this suite`);
+    for (const t of ctx.failing) extra.push({ test: t, kind: 'nightly-failure', path: 'nightly' });
+    for (const l of ctx.learned.edges) {
+      const from = l.from.filter((f) => changed.includes(f));
+      if (!suite.has(l.test) || !from.length) continue;
+      extra.push({ test: l.test, kind: 'learned', path: from[0] });
+      merge.info.learned.push({ test: l.test, from });
+    }
+  }
   const roots = [...tests, ...e2eFiles];
-  if (!roots.length || !changed.length) return pick([]);
+  if (!roots.length || !changed.length) return pick(extra);
 
   const graph = await importGraph(cwd, cfg, roots);
   if (graph.unresolved) return all('UNRESOLVED_IMPORT', `${graph.unresolved.source} imports ${graph.unresolved.spec}, which could not be resolved`);
@@ -137,6 +162,8 @@ async function select(cwd: string, cfg: GuardrailsConfig, inputs: SelectionInput
     const c = via.get(r);
     if (c) add(r, c === r ? 'changed' : 'import', c);
   }
+  // A learned edge ties its changed files to a test, so those files have an owner.
+  for (const e of extra) { add(e.test, e.kind, e.path); if (e.kind === 'learned') for (const f of merge?.info.learned.find((l) => l.test === e.test)?.from ?? []) owned.add(f); }
 
   // Mention tier: a test whose text names a changed file by path, base name or stem (4+ characters).
   const text = new Map<string, string>();
@@ -202,7 +229,8 @@ async function select(cwd: string, cfg: GuardrailsConfig, inputs: SelectionInput
   const blind = (f: ClassifiedFile): boolean => (f.class === 'data' || f.class === 'unknown' || (f.class === 'source' && !GRAPH_EXT.test(f.path))) && lost(f);
   const orphan = files.find(blind);
   if (orphan) return all('NO_OWNER', `${orphan.path} changed and no test imports or names it`);
-  if (!edges.length && files.some((f) => f.class === 'source' || f.class === 'data' || f.class === 'unknown')) return all('EMPTY_SELECTION', 'source changed but no test was selected');
+  // A failing nightly test runs regardless, so it must not hide a change that no test is tied to.
+  if (!edges.some((e) => e.kind !== 'nightly-failure') && files.some((f) => f.class === 'source' || f.class === 'data' || f.class === 'unknown')) return all('EMPTY_SELECTION', 'source changed but no test was selected');
   const loose = files.find((f) => f.class === 'source' && lost(f));
   if (loose) return all('NO_OWNER', `${loose.path} changed and no test imports or names it`);
   const total = tests.length + e2eFiles.length;
