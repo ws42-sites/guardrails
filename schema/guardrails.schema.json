@@ -1311,6 +1311,39 @@
                 ".nvmrc"
               ]
             },
+            "dataGlobs": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "default": [
+                "**/fixtures/**",
+                "**/__fixtures__/**",
+                "**/__snapshots__/**",
+                "**/*.snap",
+                "**/templates/**",
+                "**/{test,tests,__tests__}/**/*.{json,yaml,yml,sql,csv}"
+              ]
+            },
+            "selection": {
+              "type": "object",
+              "properties": {
+                "maxFraction": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1,
+                  "default": 0.6
+                },
+                "minTests": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "default": 20
+                }
+              },
+              "additionalProperties": false,
+              "default": {}
+            },
             "na": {
               "type": "object",
               "properties": {
