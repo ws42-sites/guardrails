@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LOCK_FLOOR_PATHS, loadConfig, parseConfig } from './config.js';
 import { detect, type Detection } from './detect.js';
-import { ensureDevDependency, renderWorkflow } from './init-install.js';
+import { ensureDevDependency, ensureTestChanged, renderWorkflow } from './init-install.js';
 import { AGENT_JSON_FILES, BOM, parseAgentJson } from './init-json.js';
 import { planAssertionSetup } from './init-wire.js';
 import { UNREAD_EXT } from './languages.js';
@@ -261,6 +261,11 @@ export function init(opts: InitOptions): InitResult {
   // After the test-setup wiring, which may also edit package.json, so this reads the file as it now stands.
   if (!site && ensureDevDependency(opts.cwd, dry)) {
     // Hooks, MCP and CI all call the installed package; without this line nothing they run exists.
+    if (!written.includes('package.json')) written.push('package.json');
+    if (!merged.includes('package.json')) merged.push('package.json');
+  }
+  // CI-1 trusts a test:changed script, and no template ran `guardrails affected`, so add one that does.
+  if (!site && ensureTestChanged(opts.cwd, detection.jsRunner, dry)) {
     if (!written.includes('package.json')) written.push('package.json');
     if (!merged.includes('package.json')) merged.push('package.json');
   }

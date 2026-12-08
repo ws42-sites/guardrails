@@ -6,7 +6,8 @@ import { inDeadStep } from './workflow-steps.js';
 
 /** A test command that runs the whole suite (no change scoping). */
 const FULL_TEST = /(\b(npm|pnpm|yarn|bun) (run (-s |--silent )?)?test(:ci|:full|:all)?|\bvitest run|\bplaywright test|\bnode --test|(?<![\w:./@-])jest)(?=\s|$|["'])/;
-const SCOPED = /--changed|--onlyChanged|--findRelatedTests|--related|related\b|--only-changed|affected|test:changed|verify:changed|--grep|--since|--last-failed/;
+// Whole words only: "unrelated" or "unaffected" in a command is not scoping. --grep, --since and --last-failed stay because the CI-01 mutant tests pin them.
+const SCOPED =/--changed|--onlyChanged|--findRelatedTests|--related|(?<!\w)related(?!\w)|--only-changed|(?<!\w)affected(?!\w)|test:changed|verify:changed|--grep|--since|--last-failed/;
 /** A runner given named test files (no glob) runs a focused set, not the whole suite. */
 const NAMED = /(vitest run|playwright test|node --test)\b(?!.*\*).*\s\S+\.(test|spec)\.[cm]?[jt]sx?\b/;
 const GUARDED = /if:.*(schedule|workflow_dispatch|event_name\s*!=\s*'pull_request'|github\.event_name\s*==\s*'push'|refs\/heads\/main)/;

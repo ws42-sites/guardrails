@@ -5,6 +5,9 @@ import { z } from 'zod';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { run } from './runner.js';
+import { affectedTests, releaseSelection } from './affected.js';
+import { buildProof } from './affected-proof.js';
+import { type Depth, resolveDepth } from './depth.js';
 import { toJson, toMarkdown, toText } from './report.js';
 import { RULES, ruleInfo } from './rules.js';
 import { loadConfig } from './config.js';
@@ -21,7 +24,15 @@ const VERSION = (JSON.parse(readFileSync(new URL('../package.json', import.meta.
 const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
 const fail = (e: unknown) => ({ ...text(`error: ${e instanceof Error ? e.message : String(e)}`), isError: true });
 const cwdArg = z.string().optional().describe('Project root. Defaults to the server working directory (or GUARDRAILS_CWD).');
+const depthArg = z.enum(['dev', 'merge', 'release']).optional().describe('dev: changes against HEAD (partial). merge: changes against the base. release: everything, ignoring the base. Default: GUARDRAILS_DEPTH, then the CI event, then merge.');
 const rootOf = (cwd?: string) => cwd ?? process.env.GUARDRAILS_CWD ?? process.cwd();
+
+/** The project root, its config and the depth (explicit, else GUARDRAILS_DEPTH or the CI event; undefined when none applies), shared by the two change-scoped tools. */
+function scopeOf(cwd: string | undefined, depth: Depth | undefined) {
+  const root = rootOf(cwd);
+  const cfg = loadConfig(root);
+  return { root, cfg, depth: depth ?? resolveDepth(undefined, process.env, cfg.baseBranch)?.depth };
+}
 
 const git = (cwd: string, ...args: string[]): string | null => {
   try {
@@ -80,6 +91,33 @@ export function createServer(): McpServer {
       const r = await run({ cwd: root, base: chosen.base, only, clockShift, knip: !only || only.includes('arch') });
       return text(`${chosen.note}
 ${toText(r)}`);
+    } catch (e) { return fail(e); }
+  });
+
+  server.registerTool('guardrails_affected_tests', {
+    description: 'Read-only: which test files a change can affect, as the guardrails.selection/1 proof JSON (decision selected or all, a reason code, and per-test why). Run only the selected tests; when decision is all, run everything. Changes nothing in the project.',
+    inputSchema: { cwd: cwdArg, base: z.string().optional().describe('Git ref to compare with (default: the configured base branch). Ignored at dev and release depth.'), depth: depthArg },
+  }, async ({ cwd, base, depth }) => {
+    try {
+      const { root, cfg, depth: resolved } = scopeOf(cwd, depth);
+      const d = resolved ?? 'merge';
+      const a = d === 'release' ? releaseSelection(root, cfg) : await affectedTests(root, cfg, d === 'dev' ? 'HEAD' : base ?? defaultBase(root).base ?? `origin/${cfg.baseBranch}`);
+      return text(JSON.stringify(buildProof(a), null, 2));
+    } catch (e) { return fail(e); }
+  });
+
+  server.registerTool('guardrails_check_changed', {
+    description: 'Read-only: run the guardrails checks on what changed (check --changed). Groups whose inputs did not change are skipped and listed with the reason; arch, gaming, scope, failbase and mutation always run, and any global file change runs everything. Returns the findings and the skipped groups as JSON.',
+    inputSchema: { cwd: cwdArg, base: z.string().optional().describe('Git ref to compare with (default: the configured base branch). Ignored at dev and release depth.'), depth: depthArg },
+  }, async ({ cwd, base, depth }) => {
+    try {
+      const { root, depth: d } = scopeOf(cwd, depth);
+      const chosen = base === undefined ? defaultBase(root) : { base, note: `diff mode: ${base} (as asked)` };
+      const r = await run({ cwd: root, base: chosen.base, depth: d ?? (chosen.base ? 'merge' : 'dev'), changed: true });
+      return text(JSON.stringify({
+        note: chosen.note, ok: r.ok, counts: r.counts, depth: r.depth ?? null, skipped: r.skipped ?? [], ran: r.ran ?? [],
+        findings: r.findings.filter((f) => !f.known).map(({ rule, mode, file, line, message }) => ({ rule, mode, file, line, message })),
+      }, null, 2));
     } catch (e) { return fail(e); }
   });
 

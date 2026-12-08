@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import type { GuardrailsConfig } from './config.js';
-import { affectedTests, type Affected, type EdgeKind } from './affected.js';
+import { affectedTests, releaseSelection, RELEASE_BASE, type Affected, type EdgeKind } from './affected.js';
 import type { ReasonCode } from './affected-rules.js';
 import { stableJson } from './affected-rules.js';
 
@@ -47,6 +47,7 @@ const WHY: Record<ReasonCode, string> = {
   ABOVE_THRESHOLD: 'the change reaches most of the suite, so running it all is safer and nearly as fast',
   SELECTOR_ERROR: 'the selector failed or timed out, so it fell back to everything',
   DOCS_ONLY: 'only documentation changed',
+  RELEASE_DEPTH: 'release depth runs everything, whatever changed',
 };
 
 const HOW: Record<EdgeKind, string> = {
@@ -75,7 +76,8 @@ export async function verifyProof(cwd: string, cfg: GuardrailsConfig, file: stri
   if (sha(body) !== hash) diffs.push('hash: the recorded hash does not match the proof content');
   // The recorded merge base is the exact commit the selection was measured from; the ref name may have moved since.
   const inside = relative(cwd, resolve(cwd, file)).replace(/\\/g, '/');
-  const now = await affectedTests(cwd, cfg, rec.mergeBase ?? rec.base, { ignore: [inside] });
+  // A release proof was never measured from a base, so it is recomputed the same way.
+  const now = rec.base === RELEASE_BASE ? releaseSelection(cwd, cfg) : await affectedTests(cwd, cfg, rec.mergeBase ?? rec.base, { ignore: [inside] });
   const cur = buildProof({ ...now, inputs: { ...now.inputs, base: rec.base } });
   for (const k of ['head', 'mergeBase', 'configSha256', 'decision', 'reason', 'reasonText'] as const) {
     if (cur[k] !== rec[k]) diffs.push(`${k}: recorded ${rec[k] ?? 'none'}, now ${cur[k] ?? 'none'}`);
