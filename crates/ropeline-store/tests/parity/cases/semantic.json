@@ -121,21 +121,24 @@
      "op": "reserve",
      "project": "project",
      "characters": 60,
-     "limit": 100
+     "limit": 100,
+     "month": "2026-11"
     },
     {
      "op": "reserve",
      "project": "project",
      "characters": 60,
      "limit": 100,
-     "as": "b"
+     "as": "b",
+     "month": "2026-11"
     },
     {
      "op": "reserve",
      "project": "project",
      "characters": 40,
      "limit": 100,
-     "as": "b"
+     "as": "b",
+     "month": "2026-11"
     },
     {
      "op": "close"
