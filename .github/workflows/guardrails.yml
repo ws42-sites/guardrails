@@ -1,8 +1,16 @@
 # Reusable workflow. Call it from a project:
+#   on:
+#     pull_request:
+#       types: [opened, synchronize, reopened, labeled, unlabeled]
+#     push:
+#       branches: [main]
 #   jobs:
 #     guardrails:
 #       uses: ws42-sites/guardrails/.github/workflows/guardrails.yml@v0.7.0
 # Pin that line to a released tag. The repository is public, so other repositories can call it.
+# Keep labeled and unlabeled in the types: the default pull_request types do not fire when a code owner adds an approval label.
+# "Re-run jobs" replays the original event payload, so it does not see labels added since. Add or re-apply the label to trigger a fresh run.
+# An approval label only counts when it was applied after the PR's latest commit: push again and the owner must re-apply it.
 name: guardrails
 on:
   workflow_call:
@@ -92,10 +100,43 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: '${{ inputs.node-version }}', cache: npm }
       - run: ${{ inputs.install-command }}
+      # Override labels count only when a maintainer or admin applied them. A write-role token (the agent's) cannot self-approve.
+      - id: vlabels
+        name: verify override labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -o pipefail
+          keep=""
+          if [ -n "$PR" ] && [ -n "$LABELS" ]; then
+            # An approval is for the commits that existed when it was given. Labels applied before the head commit are stale.
+            if ! headat="$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA" --jq .commit.committer.date)" || [ -z "$headat" ]; then
+              echo "::warning::could not read the head commit time; ignoring all labels"
+              LABELS=""
+            fi
+          fi
+          if [ -n "$PR" ] && [ -n "$LABELS" ]; then
+            if ev="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/events?per_page=100" | jq -rs '(add // []) | map(select((.event == "labeled" or .event == "unlabeled") and .label != null)) | group_by(.label.name) | map(last) | map(select(.event == "labeled" and .actor != null)) | .[] | .actor.login + "|" + .created_at + "|" + .label.name')"; then
+              while IFS='|' read -r login at name; do
+                [ -z "$name" ] && continue
+                case ",$LABELS," in *",$name,"*) ;; *) continue ;; esac
+                # Both times are UTC ISO 8601 (Z), so a string comparison orders them.
+                if [[ "$at" < "$headat" ]]; then echo "::warning::label '$name' ignored: applied $at, before the latest commit ($headat); re-apply it to approve the new commits"; continue; fi
+                role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$login/permission" --jq .role_name 2>/dev/null || true)"
+                if [ "$role" = admin ] || [ "$role" = maintain ]; then keep="${keep:+$keep,}$name"; echo "approval label '$name' honoured: applied by $login at $at" >> "$GITHUB_STEP_SUMMARY"; else echo "::warning::label ignored: not applied by a maintainer or admin ($login, role '${role:-unknown}')"; fi
+              done <<< "$ev"
+            else
+              echo "::warning::could not verify who applied the labels; ignoring all labels"
+            fi
+          fi
+          echo "labels=$keep" >> "$GITHUB_OUTPUT"
       - name: guardrails check
         env:
           CLI: ${{ inputs.cli }}
-          GUARDRAILS_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          GUARDRAILS_LABELS: ${{ steps.vlabels.outputs.labels }}
           BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
           # The clock-shift rerun is a full-suite run: main and nightly only (CI-1).
           CLOCK: ${{ inputs.clock-shift && github.event_name != 'pull_request' && '--clock-shift' || '' }}
@@ -114,13 +155,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          # The same maintainer-verified labels the check used, so the record lists the overrides that actually applied.
+          GUARDRAILS_LABELS: ${{ steps.vlabels.outputs.labels }}
         run: |
           echo '[]' > guardrails-events.json; echo '[]' > guardrails-comments.json
           if [ -n "$PR" ]; then
-            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/events?per_page=100" > guardrails-events.json 2>/dev/null || echo '[]' > guardrails-events.json
-            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" > guardrails-comments.json 2>/dev/null || echo '[]' > guardrails-comments.json
+            # --paginate emits one JSON array per page; jq -s merges them so a busy PR is not cut off at 100.
+            if gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/events?per_page=100" | jq -s 'add // []' > guardrails-events.json.tmp; then mv guardrails-events.json.tmp guardrails-events.json; else echo "::warning::could not read PR events; override authors will be blank"; fi
+            # Only people who applied a label may supply a justification, so a drive-by comment cannot rewrite it.
+            if gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" | jq -s --slurpfile ev guardrails-events.json '($ev[0] | map(select(.event == "labeled") | .actor.login) | unique) as $who | (add // []) | map(select(.user.login as $u | $who | any(. == $u)))' > guardrails-comments.json.tmp; then mv guardrails-comments.json.tmp guardrails-comments.json; else echo "::warning::could not read PR comments; override reasons will be blank"; fi
           fi
           $CLI provenance record --report guardrails-report.json --head "$HEAD_SHA" --events guardrails-events.json --comments guardrails-comments.json --format markdown >> "$GITHUB_STEP_SUMMARY"
+          # An override with no recorded actor is unattributed. Say so loudly instead of shipping a blank record.
+          if [ -f guardrails-provenance.json ] && blank="$(jq -r '[.overrides[]? | select(.by == "") | .label] | join(", ")' guardrails-provenance.json)" && [ -n "$blank" ]; then
+            echo "::warning::provenance has override(s) with no recorded actor: $blank"
+          fi
           $CLI provenance verify --head "$HEAD_SHA" --report guardrails-report.json
       - name: stamp guardrails report
         if: always()
@@ -135,14 +184,28 @@ jobs:
           STAMP_RUN_ATTEMPT: ${{ github.run_attempt }}
           STAMP_WORKFLOW: ${{ github.workflow }}
           STAMP_REPOSITORY: ${{ github.repository }}
-          STAMP_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          STAMP_LABELS: ${{ toJSON(split(steps.vlabels.outputs.labels, ',')) }}
         run: |
           if [ ! -s guardrails-report.json ] || ! jq -se 'length == 1 and (.[0] | type == "object")' guardrails-report.json >/dev/null 2>&1; then
             echo "guardrails-report.json missing or invalid; skipping stamp"
             exit 0
           fi
           GENERATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-          GUARDRAILS_VERSION="$(node -e "try{const p=require('./package.json');if(p.name==='@ws42ca/guardrails'&&p.version){console.log(p.version);process.exit(0)}}catch{}try{const p=require('@ws42ca/guardrails/package.json');if(p.version){console.log(p.version);process.exit(0)}}catch{}process.exit(1)" 2>/dev/null || { $CLI --version 2>/dev/null | awk 'NR==1 && /^[0-9]+\.[0-9]+/ { print; ok=1 } END { exit !ok }'; } || echo 'unknown')"
+          # Read the version from a package.json, never from "$CLI --version": the CLI has no such flag.
+          # Tries the repo itself, the installed dependency, then the package that owns the script named in $CLI.
+          GUARDRAILS_VERSION="$(node -e '
+            const fs = require("fs"), path = require("path");
+            const read = (f) => { try { const j = JSON.parse(fs.readFileSync(f, "utf8")); return j.name === "@ws42ca/guardrails" && j.version ? j.version : null; } catch { return null; } };
+            const tries = ["./package.json"];
+            try { tries.push(require.resolve("@ws42ca/guardrails/package.json", { paths: [process.cwd()] })); } catch {}
+            for (const tok of (process.env.CLI || "").split(/\s+/)) {
+              if (!/\.[cm]?js$/.test(tok)) continue;
+              let d = path.dirname(path.resolve(tok));
+              for (let i = 0; i < 6; i++) { tries.push(path.join(d, "package.json")); d = path.dirname(d); }
+            }
+            for (const f of tries) { const v = read(f); if (v) { console.log(v); process.exit(0); } }
+            process.exit(1);
+          ' 2>/dev/null || echo unknown)"
           CONFIG_SHA256=""
           if [ -f guardrails.config.json ]; then
             CONFIG_SHA256="$(sha256sum guardrails.config.json | awk '{print $1}')"
@@ -240,19 +303,60 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ inputs.working-directory }}/node_modules/.cache/guardrails/stryker-incremental.json
-          key: stryker-${{ github.base_ref }}-${{ steps.shardkey.outputs.key }}-${{ github.sha }}
-          restore-keys: stryker-${{ github.base_ref }}-${{ steps.shardkey.outputs.key }}-
+          # base_ref is empty on push, so fall back to ref_name: main saves stryker-main-<shard>-<sha> and PRs into main restore it.
+          key: stryker-${{ github.base_ref || github.ref_name }}-${{ steps.shardkey.outputs.key }}-${{ github.sha }}
+          restore-keys: |
+            stryker-${{ github.base_ref || github.ref_name }}-${{ steps.shardkey.outputs.key }}-
+            stryker-full-${{ steps.shardkey.outputs.key }}-
+      # Override labels count only when a maintainer or admin applied them. A write-role token (the agent's) cannot self-approve.
+      - id: vlabels
+        name: verify override labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -o pipefail
+          keep=""
+          if [ -n "$PR" ] && [ -n "$LABELS" ]; then
+            # An approval is for the commits that existed when it was given. Labels applied before the head commit are stale.
+            if ! headat="$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA" --jq .commit.committer.date)" || [ -z "$headat" ]; then
+              echo "::warning::could not read the head commit time; ignoring all labels"
+              LABELS=""
+            fi
+          fi
+          if [ -n "$PR" ] && [ -n "$LABELS" ]; then
+            if ev="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/events?per_page=100" | jq -rs '(add // []) | map(select((.event == "labeled" or .event == "unlabeled") and .label != null)) | group_by(.label.name) | map(last) | map(select(.event == "labeled" and .actor != null)) | .[] | .actor.login + "|" + .created_at + "|" + .label.name')"; then
+              while IFS='|' read -r login at name; do
+                [ -z "$name" ] && continue
+                case ",$LABELS," in *",$name,"*) ;; *) continue ;; esac
+                # Both times are UTC ISO 8601 (Z), so a string comparison orders them.
+                if [[ "$at" < "$headat" ]]; then echo "::warning::label '$name' ignored: applied $at, before the latest commit ($headat); re-apply it to approve the new commits"; continue; fi
+                role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$login/permission" --jq .role_name 2>/dev/null || true)"
+                if [ "$role" = admin ] || [ "$role" = maintain ]; then keep="${keep:+$keep,}$name"; echo "approval label '$name' honoured: applied by $login at $at" >> "$GITHUB_STEP_SUMMARY"; else echo "::warning::label ignored: not applied by a maintainer or admin ($login, role '${role:-unknown}')"; fi
+              done <<< "$ev"
+            else
+              echo "::warning::could not verify who applied the labels; ignoring all labels"
+            fi
+          fi
+          echo "labels=$keep" >> "$GITHUB_OUTPUT"
       - name: mutation (changed files in mutation tiers)
         env:
           CLI: ${{ inputs.cli }}
-          GUARDRAILS_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          GUARDRAILS_LABELS: ${{ steps.vlabels.outputs.labels }}
           BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
           SHARD: ${{ matrix.shard }}
         run: |
           MUTATE=""
           if [ "$SHARD" != "1/1" ]; then
-            CHANGED="$(git diff --name-only --diff-filter=AMR "$BASE"...HEAD | grep -E '\.(ts|tsx|js|mjs|cjs)$' | grep -vE '(^|/)(test|tests|__tests__)/|\.(test|spec)\.' | paste -sd, -)"
-            [ -n "$CHANGED" ] && MUTATE="$($CLI shard --shard "$SHARD" --glob "$CHANGED" 2>/dev/null | paste -sd, -)"
+            # Same extensions as the CLI's own source filter (SOURCE_EXT): ts tsx js jsx mjs cjs mts cts. grep finding nothing is fine, so it is wrapped.
+            CHANGED="$(git diff --name-only --diff-filter=AMR "$BASE"...HEAD | { grep -E '\.(ts|tsx|js|jsx|mjs|cjs|mts|cts)$' || true; } | { grep -vE '(^|/)(test|tests|__tests__)/|\.(test|spec)\.' || true; } | paste -sd, -)"
+            if [ -n "$CHANGED" ]; then
+              # A failing shard command must fail the job, not look like "no changed files"; stderr stays visible.
+              $CLI shard --shard "$SHARD" --glob "$CHANGED" > "$RUNNER_TEMP/shard.txt" || { echo "::error::guardrails shard failed"; exit 1; }
+              MUTATE="$(paste -sd, - < "$RUNNER_TEMP/shard.txt")"
+            fi
             if [ -z "$MUTATE" ]; then echo "shard $SHARD has no changed files"; exit 0; fi
             MUTATE="--mutate $MUTATE"
           fi
@@ -297,7 +401,8 @@ jobs:
           GLOBS="$(node -e "try{const c=require('./guardrails.config.json');const t=(c.mutation&&c.mutation.tiers)||['T1'];console.log(t.flatMap((x)=>(c.tiers&&c.tiers[x])||[]).join(','))}catch{console.log('')}")"
           MUTATE=""
           if [ "$SHARD" != "1/1" ] && [ -n "$GLOBS" ]; then
-            MUTATE="$($CLI shard --shard "$SHARD" --glob "$GLOBS" 2>/dev/null | paste -sd, -)"
+            $CLI shard --shard "$SHARD" --glob "$GLOBS" > "$RUNNER_TEMP/shard.txt" || { echo "::error::guardrails shard failed"; exit 1; }
+            MUTATE="$(paste -sd, - < "$RUNNER_TEMP/shard.txt")"
             if [ -z "$MUTATE" ]; then echo "shard $SHARD has no mutation-tier files"; exit 0; fi
             MUTATE="--mutate $MUTATE"
           fi
@@ -326,6 +431,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
+      # The inline allow marker would let the agent silence the scanner per line. Allowlisting belongs in .gitleaksignore (code-owned).
+      - name: reject inline scanner allow markers
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          RANGE: ${{ format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) }}
+        run: |
+          # Built in two pieces so this workflow does not trip its own check.
+          MARK='gitleaks'':allow'
+          if hits="$(git log -p --unified=0 --no-color "$RANGE" | grep -E '^[+]' | grep -vE '^[+]{3} ' | grep -F "$MARK")"; then
+            echo "::error::added lines contain an inline scanner allow marker; use .gitleaksignore (code-owned) instead"
+            echo "$hits" | wc -l
+            exit 1
+          fi
       - name: gitleaks
         env:
           RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}
@@ -344,19 +462,28 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
     steps:
       - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '${{ inputs.node-version }}', cache: npm }
+      # Install first: PR install scripts must never run while the hidden tests are on disk.
+      - run: ${{ inputs.install-command }}
       - uses: actions/checkout@v4
         with:
           repository: ${{ inputs.holdout-repo }}
           token: ${{ secrets.holdout-token }}
           path: .holdout-src
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        with: { node-version: '${{ inputs.node-version }}', cache: npm }
-      - run: ${{ inputs.install-command }}
+      # The PR's test command still runs the hidden tests, so cut the network (no exfiltration) and keep test names out of the public log.
       - name: guardrails holdout
         env:
           CLI: ${{ inputs.cli }}
-        run: $CLI holdout --dir "$GITHUB_WORKSPACE/.holdout-src"
+        run: |
+          rc=0
+          sudo unshare --net -- bash -c 'ip link set lo up; exec sudo -u "$0" env "PATH=$PATH" "HOME=$HOME" bash -c "$1"' "$(id -un)" "$CLI holdout --dir \"$GITHUB_WORKSPACE/.holdout-src\"" > "$RUNNER_TEMP/holdout.log" 2>&1 || rc=$?
+          echo "holdout exit code: $rc; hidden tests failed: $(grep -c 'hidden test failed' "$RUNNER_TEMP/holdout.log" || true)"
+          if [ "$rc" -ne 0 ] && ! grep -q 'hidden test failed' "$RUNNER_TEMP/holdout.log"; then echo "holdout run error (details withheld from the public log)"; fi
+          rm -f "$RUNNER_TEMP/holdout.log"
+          exit $rc
   codeql:
     # Callers that enable codeql: true must grant security-events: write (and contents: read) on the calling job.
     if: ${{ inputs.codeql }}
