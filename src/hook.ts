@@ -53,6 +53,11 @@ export function isProtected(cwd: string, cfg: GuardrailsConfig, rel: string): st
   return null;
 }
 
+// `confirm` as an argument to any Guardrails entry point: option-first, npx with a version, or the built file run through node.
+const CONFIRM_FORM = /\bguardrails\b[^;&|\n]*\bconfirm\b|\b(?:dist\/)?cli(?:\.[cm]?js)?\b[^;&|\n]*\bconfirm\b/;
+// Ways to run a command without the agent marker: unset, an empty value (bare or quoted), or env -u / --unset.
+const AGENT_UNSET = String.raw`unset\s+GUARDRAILS_AGENT|GUARDRAILS_AGENT=\s*(?:\s|$|""|'')|\benv\b[^;&|\n]*(?:-u\s*|--unset[= ])GUARDRAILS_AGENT`;
+
 /** Decide whether an agent tool call may run. Never throws: a broken guard must not wedge the agent. */
 export function guard(payload: Payload, env: NodeJS.ProcessEnv = process.env): GuardResult {
   if (env[UNLOCK_ENV] === '1') return { allow: true };
@@ -76,7 +81,9 @@ export function guard(payload: Payload, env: NodeJS.ProcessEnv = process.env): G
     const why = isProtected(cwd, cfg, r);
     if (why) return { allow: false, path: r, reason: `guardrails: ${r} is protected (${why}). ${tip}` };
   }
-  if (command && (/\bguardrails\s+journeys\s+(approve|draft)\b|\binit\b.*--preset/.test(command) || new RegExp(`${UNLOCK_ENV}|unset\\s+GUARDRAILS_AGENT|GUARDRAILS_AGENT=\\s*(\\s|$)`).test(command)))
+  if (command && CONFIRM_FORM.test(command))
+    return { allow: false, reason: `guardrails: agents may not run "guardrails confirm". Only a person can accept proposals. Show them with npx guardrails proposals (or guardrails_scan_proposals) and give the user the exact confirm command to run themselves.` };
+  if (command && (/\bguardrails\b[^;&|\n]*\bjourneys\s+(?:approve|draft)\b|\binit\b.*--preset/.test(command) || new RegExp(`${UNLOCK_ENV}|${AGENT_UNSET}`).test(command)))
     return { allow: false, reason: `guardrails: agents may not add, approve or unlock journeys, tests or guardrails. ${tip}` };
   if (command && WRITE_SHELL.test(command) && !/\bguardrails\s+flag\b/.test(command)) {
     for (const token of command.split(/[\s'"`;|&()<>]+/).filter((t) => /[./]/.test(t))) {

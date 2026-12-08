@@ -53,6 +53,16 @@ That is the whole setup. `init` detects your stack (test runner, source folders,
 
 Note: run `npx guardrails --help` or `npx guardrails <command> --help` for usage (both exit `0` and print to stdout).
 
+## Find the rules you already have
+
+Most projects already hold rules in other tools. Guardrails finds them; a person decides what to turn on.
+
+1. `npx guardrails scan` reads your dependency-cruiser and ESLint rules, lint and tool config files (such as ESLint, Ruff, Biome and cargo-deny configs, which it proposes locking), test titles, e2e tests and CODEOWNERS. It changes no tracked file, and writes its proposals to `.guardrails/proposals.json`, a local cache that git ignores.
+2. `npx guardrails proposals` shows them in plain words, grouped by trust, with the file and line each came from. Rules a person wrote elsewhere come first, then facts Guardrails observed. You can also ask your agent to go through them with you: it reads the same list but cannot accept anything.
+3. `npx guardrails confirm` is the only step that writes `guardrails.config.json`, and only a person can run it. Run it bare in a terminal to pick, or use the exact command `proposals` prints (`confirm --accept recommended --digest <hex>`).
+
+Imported rules block new violations at once, and the violations already there are baselined. Journeys always arrive unapproved and stay drafts until a person runs `npx guardrails journeys approve <ID>`. To decline something, run `npx guardrails proposals --explain <id>` to see exactly what it would add, then `npx guardrails confirm --reject <id> --digest <hex>`: it is not proposed again. Commit `guardrails.config.json` and `.guardrails/confirmations.jsonl` afterwards.
+
 ## Configuration
 
 Everything lives in `guardrails.config.json` (and optionally `guardrails.md`). Unknown keys fail CFG-1 so a typo cannot silently disable a rule.
