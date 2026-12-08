@@ -417,6 +417,34 @@
       "TELEM-02": {
         "tier": "T1",
         "behaviour": "Telemetry sends are fire-and-forget with a timeout and never change a command result or throw"
+      },
+      "MCP-03": {
+        "tier": "T2",
+        "behaviour": "MCP scan tools only read: they list and explain proposals and hand the human the confirm command"
+      },
+      "SCAN-02": {
+        "tier": "T2",
+        "behaviour": "Rules from dependency-cruiser and ESLint import exactly or are listed as unreadable, and rule files are proposed as locks"
+      },
+      "SCAN-04": {
+        "tier": "T2",
+        "behaviour": "review shows proposals in plain words, grouped by trust, with evidence and the exact confirm command"
+      },
+      "CONFIRM-02": {
+        "tier": "T2",
+        "behaviour": "confirm adds without overwriting, validates the config, baselines imported rules and logs every decision"
+      },
+      "SCAN-01": {
+        "tier": "T2",
+        "behaviour": "scan writes a stable proposals file with evidence and never reads outside the project"
+      },
+      "CONFIRM-01": {
+        "tier": "T2",
+        "behaviour": "confirm is human-only, bound to the reviewed digest, and accepts only what a fresh scan reproduces"
+      },
+      "SCAN-03": {
+        "tier": "T2",
+        "behaviour": "Spec IDs already used in tests and existing e2e tests become spec and draft journey proposals"
       }
     }
   },
