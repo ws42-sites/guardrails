@@ -11,6 +11,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      # A tag can be pushed on any commit by anyone with push rights. Only a commit already on main may release.
+      - name: tag commit is on main
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::tag commit $GITHUB_SHA is not on main; refusing to release" >&2; exit 1; }
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -26,19 +31,17 @@ jobs:
       - run: node scripts/audit-exceptions.mjs
       - run: node scripts/check-release.mjs
 
-  release:
+  # Build with no write access and no dependency install scripts, then hand the tarball on. The same file is published and attached.
+  build:
     needs: verify
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
     steps:
       - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-          registry-url: https://registry.npmjs.org
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm run build
       - run: npm pack
       - name: Changelog notes for this tag
@@ -59,35 +62,74 @@ jobs:
             echo "CHANGELOG.md section ## [$ver] has no notes" >&2
             exit 1
           fi
-      - name: Attach GitHub Release tarball
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" ./*.tgz --clobber
-          else
-            gh release create "$RELEASE_TAG" ./*.tgz --title "$RELEASE_TAG" --notes-file release-notes.md --verify-tag
-          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: |
+            *.tgz
+            release-notes.md
+          if-no-files-found: error
+
+  # Publishing sits behind the npm-publish Environment: add required reviewers to it in the repository settings.
+  # Publish comes before the GitHub release, so a missing token cannot leave a public release for an unpublished version.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
       - name: Check npm provenance preflight
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "NPM_TOKEN is not set. Add the repository secret NPM_TOKEN (an npm Automation token) before this tag can publish." >&2
+            echo "NPM_TOKEN is not set. Add the secret NPM_TOKEN (an npm Automation token) to the npm-publish environment before this tag can publish." >&2
             exit 1
           fi
           if [ "$REPO_PRIVATE" = "true" ]; then
             echo "npm provenance requires a public source repository. Make the repository public before publishing with --provenance." >&2
             exit 1
           fi
-      - name: Publish to npm
+      - name: Publish the packed tarball to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "NPM_TOKEN is not set. Add the repository secret NPM_TOKEN (an npm Automation token) before this tag can publish." >&2
+            echo "NPM_TOKEN is not set. Add the secret NPM_TOKEN (an npm Automation token) to the npm-publish environment before this tag can publish." >&2
             exit 1
           fi
-          npm publish --access public --provenance
+          set -- ./*.tgz
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then echo "expected exactly one tarball, found: $*" >&2; exit 1; fi
+          npm publish --access public --provenance "$1"
+
+  release:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+      - name: Attach GitHub Release tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          # No --clobber: a re-pushed tag must not overwrite assets that were already published.
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" ./*.tgz
+          else
+            gh release create "$RELEASE_TAG" ./*.tgz --title "$RELEASE_TAG" --notes-file release-notes.md --verify-tag
+          fi
