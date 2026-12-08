@@ -37,10 +37,10 @@ describe('INIT-03 init sets up Codex CLI: MCP server, agent marker and a guard h
     const res = init({ cwd: r.dir });
     expect(res.written).toEqual(expect.arrayContaining(['.codex/hooks.json', '.codex/config.toml']));
     const toml = readFileSync(join(r.dir, '.codex/config.toml'), 'utf8');
-    expect(toml).toContain('[mcp_servers.guardrails]\ncommand = "npx"\nargs = ["--no-install", "guardrails-mcp"]');
+    expect(toml).toContain('[mcp_servers.guardrails]\ncommand = "npx"\nargs = ["--no-install", "-p", "@ws42ca/guardrails", "guardrails-mcp"]');
     expect(toml).toContain('[shell_environment_policy.set]\nGUARDRAILS_AGENT = "codex"');
     const hook = JSON.parse(readFileSync(join(r.dir, '.codex/hooks.json'), 'utf8')).hooks.PreToolUse[0];
-    expect([hook.matcher, hook.hooks[0].command]).toEqual(['Bash|apply_patch', 'npx --no-install guardrails hook-guard --agent codex']);
+    expect([hook.matcher, hook.hooks[0].command]).toEqual(['Bash|apply_patch', 'npx --no-install -p @ws42ca/guardrails guardrails hook-guard --agent codex']);
     expect(init({ cwd: r.dir }).written).toEqual([]);
 
     const mine = 'model = "o"\n\n[mcp_servers.other]\ncommand = "x"\n';
