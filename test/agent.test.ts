@@ -24,7 +24,7 @@ describe('INIT-01 init scaffolds a repo without clobbering it', () => {
     expect(readFileSync(join(r.dir, 'GEMINI.md'), 'utf8')).toBe('See AGENTS.md.\n');
     expect(existsSync(join(r.dir, '.github/workflows/guardrails.yml'))).toBe(true);
     const claude = JSON.parse(readFileSync(join(r.dir, '.claude/settings.json'), 'utf8'));
-    expect([claude.model, claude.env.GUARDRAILS_AGENT, claude.hooks.PreToolUse[0].hooks[0].command]).toEqual(['x', 'claude-code', 'npx --no-install guardrails hook-guard --agent claude']);
+    expect([claude.model, claude.env.GUARDRAILS_AGENT, claude.hooks.PreToolUse[0].hooks[0].command]).toEqual(['x', 'claude-code', 'node -e \'const{spawnSync}=require("child_process"),path=require("path");let m;try{m=require.resolve("@ws42ca/guardrails",{paths:[process.env.CLAUDE_PROJECT_DIR||process.cwd()]})}catch{console.error("guardrails: @ws42ca/guardrails is not installed, so tool use is blocked. Run your install command.");process.exit(2)}const r=spawnSync(process.execPath,[path.join(path.dirname(m),"cli.js"),"hook-guard","--agent","claude"],{stdio:"inherit"});process.exit(r.status===0?0:2)\'']);
     expect(init({ cwd: r.dir }).written).toEqual([]);
   });
 });
