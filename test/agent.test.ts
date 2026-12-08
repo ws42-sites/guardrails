@@ -47,7 +47,7 @@ describe('MCP-01 agents can validate a test before writing it', () => {
     const client = new Client({ name: 't', version: '0' });
     await Promise.all([createServer().connect(a), client.connect(b)]);
     const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(tools).toEqual(['guardrails_check', 'guardrails_explain_rule', 'guardrails_flag', 'guardrails_journey_coverage', 'guardrails_list_journeys', 'guardrails_list_specs', 'guardrails_mutants', 'guardrails_report', 'guardrails_validate_test']);
+    expect(tools).toEqual(['guardrails_check', 'guardrails_explain_proposal', 'guardrails_explain_rule', 'guardrails_flag', 'guardrails_journey_coverage', 'guardrails_list_journeys', 'guardrails_list_specs', 'guardrails_mutants', 'guardrails_report', 'guardrails_scan_proposals', 'guardrails_scan_status', 'guardrails_validate_test']);
     const res = await client.callTool({ name: 'guardrails_list_specs', arguments: { cwd: r.dir, tier: 'T1' } });
     expect(JSON.parse((res.content as { text: string }[])[0].text)).toEqual([{ id: 'CORE-01', tier: 'T1', behaviour: 'core adds numbers', tests: 1 }]);
     await client.callTool({ name: 'guardrails_flag', arguments: { cwd: r.dir, specId: 'CORE-01', file: 'src/core/a.test.ts', reason: 'expects 3 for add(1,1); spec says sum' } });
