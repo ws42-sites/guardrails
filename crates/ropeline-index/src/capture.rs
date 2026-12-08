@@ -20,6 +20,24 @@ const VISIBLE_HIDDEN: [&str; 2] = [".github", ".codegraph"];
 /// The one hidden file that is read: a GitLab pipeline definition.
 const VISIBLE_FILE: &str = ".gitlab-ci.yml";
 
+/// Dependency and cache folders a test walk always leaves out.
+const TEST_SKIP: [&str; 5] = ["node_modules", ".venv", "venv", "vendor", "__pycache__"];
+
+/// Build-output folder names that are also ordinary package names (`internal/build`,
+/// `src/coverage`), so a test walk leaves one out only beside the file that makes it output:
+/// `target/` next to `Cargo.toml` (it can hold gigabytes), and `build/`, `dist/` or `coverage/`
+/// next to a JavaScript or Python project file.
+fn test_output_folder(parent: &Path, name: &str) -> bool {
+    let markers: &[&str] = match name {
+        "target" => &["Cargo.toml"],
+        "build" | "dist" | "coverage" => {
+            &["package.json", "pyproject.toml", "setup.py", "setup.cfg"]
+        }
+        _ => return false,
+    };
+    markers.iter().any(|marker| parent.join(marker).is_file())
+}
+
 /// Whether an opened file is the one a path check just looked at. A path can be swapped for
 /// a link between the check and the open; where the platform names files by device and
 /// inode the two must agree.
@@ -61,6 +79,8 @@ pub struct Capture<'a> {
     clock: &'a dyn Clock,
     deadline: f64,
     skipped: &'a Cell<usize>,
+    /// Offer test files (any language `test_files::test_language` names) instead of indexed source.
+    tests: bool,
     folders: Vec<Folder>,
     current: Option<Folder>,
     names: VecDeque<String>,
@@ -86,8 +106,24 @@ impl<'a> Capture<'a> {
             clock,
             deadline,
             skipped,
+            tests: false,
             current: None,
             names: VecDeque::new(),
+        }
+    }
+
+    /// Offer the files `test_files::test_language` names instead of the indexed source files.
+    pub(crate) fn tests_only(mut self) -> Self {
+        self.tests = true;
+        self
+    }
+
+    /// Whether a file is offered. Only the source walk counts unsupported files as skipped.
+    fn wanted(&self, relative: &str, name: &str) -> bool {
+        if self.tests {
+            crate::test_files::test_language(relative).is_some()
+        } else {
+            source_language(name).is_some()
         }
     }
 
@@ -109,8 +145,9 @@ impl<'a> Capture<'a> {
                 Err(raw) => {
                     // A name that is not text cannot be stored; it is counted, not read.
                     let lossy = raw.to_string_lossy();
-                    if source_language(&lossy).is_some()
-                        || unsupported_source(&join(&folder.relative, &lossy), self.include_dist)
+                    let relative = join(&folder.relative, &lossy);
+                    if self.wanted(&relative, &lossy)
+                        || (!self.tests && unsupported_source(&relative, self.include_dist))
                     {
                         self.skip();
                     }
@@ -126,8 +163,12 @@ impl<'a> Capture<'a> {
                 kind.as_ref().is_ok_and(|kind| kind.is_dir())
             };
             if directory {
-                let wanted = (!SKIP.contains(&name.as_str())
-                    || (self.include_dist && name == "dist"))
+                let generated = if self.tests {
+                    TEST_SKIP.contains(&name.as_str()) || test_output_folder(&folder.path, &name)
+                } else {
+                    SKIP.contains(&name.as_str()) && !(self.include_dist && name == "dist")
+                };
+                let wanted = !generated
                     && (!name.starts_with('.') || VISIBLE_HIDDEN.contains(&name.as_str()))
                     && !link;
                 if wanted {
@@ -151,8 +192,8 @@ impl<'a> Capture<'a> {
             return Err(SourceError::timeout());
         }
         let relative = join(&folder.relative, name);
-        if source_language(name).is_none() {
-            if unsupported_source(&relative, self.include_dist) {
+        if !self.wanted(&relative, name) {
+            if !self.tests && unsupported_source(&relative, self.include_dist) {
                 self.skip();
             }
             return Ok(None);

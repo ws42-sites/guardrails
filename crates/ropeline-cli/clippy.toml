@@ -1,0 +1,10 @@
+# The command reads the folder it is given and never runs anything from it: no child
+# processes and no network. The integration tests opt out, because they start the built
+# ropeline binary itself.
+disallowed-types = [
+  { path = "std::process::Command", reason = "ropeline never executes anything" },
+  { path = "std::process::Child", reason = "ropeline never executes anything" },
+  { path = "std::net::TcpStream", reason = "ropeline makes no network connections" },
+  { path = "std::net::TcpListener", reason = "ropeline makes no network connections" },
+  { path = "std::net::UdpSocket", reason = "ropeline makes no network connections" },
+]

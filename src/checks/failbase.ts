@@ -11,10 +11,10 @@ import { LEGACY_LABELS, hasLabel } from '../labels.js';
 interface Assertion { title: string; status: string }
 interface VitestJson { testResults?: { name: string; assertionResults?: Assertion[] }[] }
 
-/** Vitest reports it.each titles with values filled in; turn an inventory title into a matcher. */
+/** Vitest reports it.each titles with values filled in; turn an inventory title into a matcher. A filled-in value can hold a newline (a file body, say), so placeholders match across lines. */
 export function titleMatcher(title: string): RegExp {
   const esc = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^${esc.replace(/%[sdifjoO#%]|\\\$\\\{\\\}|\\\$[a-zA-Z_.]+/g, '.*')}$`);
+  return new RegExp(`^${esc.replace(/%[sdifjoO#%]|\\\$\\\{\\\}|\\\$[a-zA-Z_.]+/g, '.*')}$`, 's');
 }
 
 const slashes = (p: string): string => p.split('\\').join('/');

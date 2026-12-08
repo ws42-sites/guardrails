@@ -22,6 +22,7 @@ pub mod py_value;
 pub mod pyast;
 pub mod relationships;
 pub mod relationships_rust;
+pub mod test_cases;
 pub mod text;
 pub mod waypoint_signals;
 pub mod waypoints;
