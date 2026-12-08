@@ -53,6 +53,7 @@ jobs:
       mutation-full: ${{ github.event_name != 'push' }}
       mutation-shards: '["1/6","2/6","3/6","4/6","5/6","6/6"]'
       review: true
+      review-shards: '["1/3","2/3","3/3"]'
       provenance: true
       secret-scan: true
       fails-on-base: true
