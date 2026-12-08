@@ -6,7 +6,8 @@ import { runCommand } from './run.js';
 
 const STRYKER_DISABLE = /(?:\/\/|\/\*)\s*Stryker\s+disable\b/i;
 
-interface StrykerMutant { status: string; mutatorName?: string; replacement?: string; location?: { start: { line: number } } }
+interface StrykerMutant { status: string; statusReason?: string; mutatorName?: string; replacement?: string; location?: { start: { line: number } } }
+const STATIC_SKIP = /^Static mutant/;
 interface StrykerFile { mutants: StrykerMutant[] }
 export interface SurvivingMutant { file: string; line: number; mutator: string; replacement: string; status: string }
 
@@ -31,6 +32,8 @@ export function strykerConfig(ctx: CheckContext, mutate: string[], cacheDir: str
     plugins: ['@stryker-mutator/vitest-runner'],
     mutate: mutate.map(escapeGlob),
     mutator: { excludedMutations: m.excludedMutations },
+    // Stryker only allows ignoreStatic with perTest coverage, so pin it rather than trust the default.
+    ...(m.ignoreStatic ? { ignoreStatic: true, coverageAnalysis: 'perTest' } : {}),
     reporters: ['json', 'clear-text'],
     jsonReporter: { fileName: join(cacheDir, 'mutation.json') },
     incremental: true,
@@ -101,9 +104,14 @@ export function checkMutation(ctx: CheckContext): CheckOutput {
     // A comment that tells Stryker to skip mutants hides them from the score, so a file that uses one proves nothing. (A file Stryker reports as all Ignored with no comment stays quiet: locked MUT-01 tests pin that.)
     if (STRYKER_DISABLE.test(readText(ctx.cwd, rel)))
       v.push(violation('TEST-8', rel, 'contains a "Stryker disable" comment, which hides mutants from the score. Remove it and kill the mutants with real assertions.', 'disabled'));
-    if (!n) continue;
+    // Skipped static mutants are left out of the score, so say how many: a pass that skipped half a file, or all of it, should look like one.
+    const skipped = f.mutants.filter((x) => x.status === 'Ignored' && STATIC_SKIP.test(x.statusReason ?? '')).length;
+    if (!n) {
+      if (skipped) perFile.push(`${rel}: not scored (${skipped} static skipped)`);
+      continue;
+    }
     const score = (100 * k) / n;
-    perFile.push(`${rel}: ${score.toFixed(1)}% (${k}/${n})`);
+    perFile.push(`${rel}: ${score.toFixed(1)}% (${k}/${n}${skipped ? `, ${skipped} static skipped` : ''})`);
     if (score < ctx.config.mutation.break)
       v.push(violation('TEST-8', rel, `mutation score ${score.toFixed(1)}% is below ${ctx.config.mutation.break}% (${n - k} surviving/uncovered of ${n}). Add assertions that kill them.`, 'score'));
   }

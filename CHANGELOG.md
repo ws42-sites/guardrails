@@ -29,6 +29,7 @@ Version: 0.7.0 · Date: 2026-11-21
 - Python, Rust and Go tests count toward specs when the `ropeline` binary is installed (its npm platform package, `PATH`, or `ROPELINE_BINARY`); nothing to configure. They feed TEST-1, TEST-2, TEST-4, TEST-5W, TEST-7 and TEST-10, are compared with the base branch from git without a checkout, and CHECK-1 drops to a warning for those languages. A spec ID decoded from a function name that matches no spec counts as untagged. A binary that fails is a CHECK-1 finding.
 - `coverage.acknowledged` lists languages the code rules cannot read that a code owner accepts. CHECK-1 then warns with a plain "not protected" line instead of blocking, and growing the list counts as weakening.
 - `guardrails doctor` prints what is and is not protected, with the one-line fix for anything blocking.
+- `mutation.ignoreStatic` (off by default) stops static mutants rerunning the whole suite. A static mutant sits in module-level code, such as a config schema, and Stryker runs every test against each one; a schema-heavy file can outlast any CI job. With the option on, each static mutant runs only against the tests that ran its code, and one that no test ran is skipped. TEST-8 shows how many each file skipped, and turning the option on counts as config weakening (TEST-7).
 
 ### Changed
 - `hook-guard` no longer loads the checks, ESLint or the TypeScript compiler, because `src/cli.ts` is now a thin entry that loads only the hook for `hook-guard`.

@@ -976,6 +976,10 @@
               },
               "default": []
             },
+            "ignoreStatic": {
+              "type": "boolean",
+              "default": false
+            },
             "exclude": {
               "type": "array",
               "items": {

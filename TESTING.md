@@ -67,7 +67,7 @@ Optional: tests the building agent never sees, in a separate private repo. The P
 Test files over 300 lines warn [TEST-4]. Split them by behaviour.
 
 ## 11. Mutation testing [TEST-8]
-Stryker runs on changed files in `mutation.tiers` (T1 by default), incrementally, with pinned mutators. A surviving mutant means no test notices that bug. Add an assertion that would. `guardrails_mutants` / `guardrails mutants` lists survivors for the agent; the gate always recomputes the score itself (agents have misreported their own scores). Stryker runs with `GUARDRAILS_MUTATION=1`: exclude slow integration suites in your Vitest config when it's set, as this repo does.
+Stryker runs on changed files in `mutation.tiers` (T1 by default), incrementally, with pinned mutators. A surviving mutant means no test notices that bug. Add an assertion that would. `guardrails_mutants` / `guardrails mutants` lists survivors for the agent; the gate always recomputes the score itself (agents have misreported their own scores). Stryker runs with `GUARDRAILS_MUTATION=1`: exclude slow integration suites in your Vitest config when it's set, as this repo does. Static mutants (module-level code, such as a config schema) rerun the whole suite each. When a file has hundreds, `"mutation": { "ignoreStatic": true }` runs each one only against the tests that ran its code and skips any that no test ran. The per-file score then shows how many were skipped, and turning the option on counts as config weakening.
 
 ## 12. Suite health [SUITE-1..6]
 `guardrails check-tests` audits the whole suite (a generic, config-driven scanner):
