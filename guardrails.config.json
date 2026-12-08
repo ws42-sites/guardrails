@@ -486,6 +486,11 @@
       "runCommand",
       "mergeBase"
     ],
+    "testEnvAllow": [
+      "test/clock-mutants.test.ts",
+      "test/failbase-mutants.test.ts",
+      "test/helpers/mut-failbase.ts"
+    ],
     "restrictedStrings": [
       {
         "pattern": "process\\.exit\\(",

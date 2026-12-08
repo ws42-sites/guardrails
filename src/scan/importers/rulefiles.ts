@@ -54,7 +54,7 @@ export const ruleFileLocks: Producer = {
       if (tool) {
         const evidence = cite(ctx.cwd, file, 1, 1, text);
         if (evidence && !PLAIN_PATH.test(file)) {
-          skipped.push({ tool, reason: sanitise(`${sanitise(file, 120)} is not locked because its name holds characters Guardrails cannot lock safely. Rename it or add the lock by hand.`, 300), evidence });
+          skipped.push({ tool, reason: sanitise(`${sanitise(file, 120)} is not locked because its name holds characters Guardrails cannot lock safely. Rename it or add the lock by hand.`, 300), evidence: { ...evidence, path: sanitise(file, 280) } });
         } else if (evidence && file.length <= 280) {
           proposals.push({
             kind: 'lock.path',

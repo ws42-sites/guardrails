@@ -98,7 +98,7 @@ describe('DIFF-01 deleting a base Python test blocks like a deleted JS test', ()
 });
 
 describe('DIFF-01 base and head compare the same bridged files', () => {
-  it('catches a deleted test whose generic name survives elsewhere, without false deletions for unread files', async () => {
+  it('catches a deleted test whose generic name survives elsewhere, without false deletions for files that never grew unreadable', async () => {
     const r = repo({
       'a/test_x.py': 'def test_init():\n    assert 1 == 1\n',
       'b/test_y.py': 'def test_init():\n    assert "longer body" == "longer body"\n',
@@ -107,7 +107,7 @@ describe('DIFF-01 base and head compare the same bridged files', () => {
     }).commit();
     r.write({ 'a/test_x.py': '', 'tests/test_grow.py': `def test_core_01_grows():\n    assert True\n${'#\n'.repeat(600_000)}` });
     const { rows } = await found(r.dir, { base: 'main', only: ['tests'] });
-    expect(rows.filter(([rule]) => ['TEST-7', 'TEST-10'].includes(String(rule))).map(([rule, file]) => [rule, file])).toEqual([['TEST-10', '(diff)'], ['TEST-7', 'a/test_x.py']]);
+    expect(rows.filter(([rule]) => ['TEST-7', 'TEST-10'].includes(String(rule))).map(([rule, file]) => [rule, file])).toEqual([['TEST-7', 'tests/test_grow.py'], ['TEST-10', '(diff)'], ['TEST-7', 'a/test_x.py']]);
     expect(rows.filter(([rule, file]) => rule === 'TEST-1' && file === 'tests/test_grow.py').map(([, , mode, message]) => [mode, message])).toEqual([
       ['warn', 'read only partly: not read by ropeline (over 1 MB, or in a dot-folder), so its test counts may be short.'],
     ]);

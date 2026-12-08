@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { GuardrailsConfig } from './config.js';
+import { joinInside } from './safe-path.js';
 
 const text = z.string().min(1);
 const sha = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/);
@@ -69,7 +70,8 @@ export function record(opts: RecordOptions): Provenance {
     overrides: overridesFrom(opts.events ?? [], opts.comments ?? [], opts.labels ?? [], opts.provenance.overrideLabelPrefix),
     generatedAt: (opts.clock ?? (() => new Date()))().toISOString(),
   });
-  const out = resolve(opts.cwd, opts.out ?? opts.provenance.out);
+  // The configured default is checked for symlinked folders; a path typed on the command line is the caller's own choice.
+  const out = opts.out === undefined ? joinInside(opts.cwd, opts.provenance.out) : resolve(opts.cwd, opts.out);
   if (out === reportPath) throw new Error('Provenance output must differ from the report');
   mkdirSync(dirname(out), { recursive: true });
   const temp = mkdtempSync(join(dirname(out), '.provenance-'));

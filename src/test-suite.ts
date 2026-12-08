@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { GuardrailsConfig } from './config.js';
 import { lineCount, matchesAny } from './util.js';
+import { joinInside } from './safe-path.js';
 
 export const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/;
 const CODE_FILE = /\.[cm]?[jt]sx?$/;
@@ -217,13 +218,14 @@ export function toBaseline(a: SuiteAudit, maxLines: number): SuiteBaseline {
 }
 
 export function readSuiteBaseline(cwd: string, file: string): SuiteBaseline | null {
-  const p = join(cwd, file);
+  const p = joinInside(cwd, file);
   return existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as SuiteBaseline) : null;
 }
 
 export function writeSuiteBaseline(cwd: string, file: string, b: SuiteBaseline): void {
-  mkdirSync(dirname(join(cwd, file)), { recursive: true });
-  writeFileSync(join(cwd, file), `${JSON.stringify(b, null, 2)}\n`);
+  const p = joinInside(cwd, file);
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, `${JSON.stringify(b, null, 2)}\n`);
 }
 
 /** Ratchet: keep each entry at min(old, current) so fixes drop out and nothing new gets in. */

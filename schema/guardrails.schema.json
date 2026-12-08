@@ -315,7 +315,8 @@
           "type": "object",
           "properties": {
             "path": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1
             },
             "specs": {
               "type": "array",
@@ -326,6 +327,7 @@
             },
             "target": {
               "type": "string",
+              "minLength": 1,
               "default": "test/holdout"
             }
           },
@@ -349,6 +351,8 @@
                 "guardrails.md",
                 ".guardrails/**",
                 ".github/CODEOWNERS",
+                "CODEOWNERS",
+                "docs/CODEOWNERS",
                 ".github/workflows/**",
                 ".claude/settings.json",
                 ".gemini/settings.json",
@@ -356,7 +360,17 @@
                 ".codex/hooks.json",
                 ".codex/config.toml",
                 ".gitleaks.toml",
-                ".gitleaksignore"
+                ".gitleaksignore",
+                ".claude/settings.local.json",
+                ".claude/hooks/**",
+                ".gemini/.env",
+                ".mcp.json",
+                ".codex/**",
+                ".git/hooks/**",
+                ".git/config",
+                "node_modules/@ws42ca/guardrails/**",
+                "node_modules/.bin/guardrails",
+                "node_modules/.bin/guardrails.*"
               ]
             }
           },
@@ -382,10 +396,12 @@
               ]
             },
             "resultsFile": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1
             },
             "dataFile": {
               "type": "string",
+              "minLength": 1,
               "default": ".guardrails/client-data.json"
             },
             "routeGlobs": {
@@ -431,6 +447,7 @@
                 },
                 "mocksDir": {
                   "type": "string",
+                  "minLength": 1,
                   "default": "design/mocks"
                 },
                 "maxDiffRatio": {
@@ -833,6 +850,7 @@
             },
             "publicDir": {
               "type": "string",
+              "minLength": 1,
               "default": "public"
             },
             "devOnly": {
@@ -1049,12 +1067,14 @@
             },
             "agentFile": {
               "type": "string",
+              "minLength": 1,
               "default": "AGENTS.md"
             },
             "pointerFiles": {
               "type": "array",
               "items": {
-                "type": "string"
+                "type": "string",
+                "minLength": 1
               },
               "default": [
                 "GEMINI.md",
@@ -1087,6 +1107,7 @@
             },
             "file": {
               "type": "string",
+              "minLength": 1,
               "default": "RUNBOOK.md"
             },
             "maxLines": {
@@ -1096,6 +1117,7 @@
             },
             "packageJson": {
               "type": "string",
+              "minLength": 1,
               "default": "package.json"
             },
             "na": {
@@ -1213,6 +1235,7 @@
             },
             "baselineFile": {
               "type": "string",
+              "minLength": 1,
               "default": ".guardrails/test-suite-baseline.json"
             },
             "exclude": {
@@ -1399,10 +1422,12 @@
         },
         "baselineFile": {
           "type": "string",
+          "minLength": 1,
           "default": ".guardrails/baseline.json"
         },
         "flagsFile": {
           "type": "string",
+          "minLength": 1,
           "default": ".guardrails/flags.json"
         },
         "coverage": {

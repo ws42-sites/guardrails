@@ -1,12 +1,12 @@
 {
   "mcpServers": {
-    "guardrails": { "command": "npx", "args": ["--no-install", "guardrails-mcp"], "cwd": "." }
+    "guardrails": { "command": "npx", "args": ["--no-install", "-p", "@ws42ca/guardrails", "guardrails-mcp"], "cwd": "." }
   },
   "hooks": {
     "BeforeTool": [
       {
         "matcher": "write_file|replace|run_shell_command",
-        "hooks": [{ "name": "guardrails-lock", "type": "command", "command": "npx --no-install guardrails hook-guard --agent gemini", "timeout": 10000 }]
+        "hooks": [{ "name": "guardrails-lock", "type": "command", "command": "npx --no-install -p @ws42ca/guardrails guardrails hook-guard --agent gemini", "timeout": 10000 }]
       }
     ]
   }

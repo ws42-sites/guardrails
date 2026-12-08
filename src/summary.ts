@@ -1,4 +1,6 @@
-import { detect, type Detection } from './detect.js';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { addCommand, detect, detectPackageManager, guardrailsDeclared, guardrailsInstalled, installCommand, type Detection } from './detect.js';
 import { baselineRules, collect, run } from './runner.js';
 import { loadConfig } from './config.js';
 import { ratchet, readBaseline, writeBaseline } from './baseline.js';
@@ -28,6 +30,16 @@ export function describeDetection(d: Detection): string[] {
   ];
 }
 
+/** What to run when the guardrails package is not usable from this repo, or null when it is. Hooks, MCP and CI all call the installed copy, so without it nothing is enforced. */
+export function installRemedy(cwd: string): string | null {
+  if (guardrailsInstalled(cwd)) return null;
+  // PnP has no node_modules for the hook and CI commands to call, so a plain install would not fix it.
+  if (existsSync(join(cwd, '.pnp.cjs'))) return `Set "nodeLinker: node-modules" in .yarnrc.yml, then run "yarn install": Yarn Plug'n'Play has no node_modules, so the agent hooks and CI cannot run guardrails.`;
+  const pm = detectPackageManager(cwd).name;
+  const run = guardrailsDeclared(cwd) ? installCommand(pm) : addCommand(pm);
+  return `Run "${run}": guardrails is not installed in this repo, so the agent hooks and CI cannot run it.`;
+}
+
 const metric = (r: Report, name: string) => r.metrics.find((m) => m.name === name);
 
 /** A crashed checker names a command line and temp paths in its message; say what it means for a person instead. */
@@ -48,7 +60,7 @@ function remedyFor(f: Finding, remedies: string[], suggestion: string | null): s
  * Plain-language outcome of a run: what is protected, what is not, and what to do next. `remedies` are
  * edits init could not make safely (TEST-9 wiring in a config it would not guess at).
  */
-export function summarize(report: Report, detection: Detection | undefined, opts: { groups: string[]; remedies?: string[] }): Summary {
+export function summarize(report: Report, detection: Detection | undefined, opts: { groups: string[]; remedies?: string[]; install?: string | null }): Summary {
   const remedies = opts.remedies ?? [];
   const live = report.findings.filter((f) => !f.known);
   const tests = Number(metric(report, 'tests')?.value ?? 0);
@@ -65,11 +77,13 @@ export function summarize(report: Report, detection: Detection | undefined, opts
   lines.push('', 'What is NOT protected', ...(gaps.length ? gaps : ['- Nothing known.']));
 
   const blocking = live.filter((f) => f.mode === 'block');
-  const fixes = [...new Set(blocking.map((f) => remedyFor(f, remedies, detection?.owner ? null : detection?.ownerSuggestion ?? null)))];
+  const fixes = [...(opts.install ? [opts.install] : []), ...new Set(blocking.map((f) => remedyFor(f, remedies, detection?.owner ? null : detection?.ownerSuggestion ?? null)))];
   const warnings = live.filter((f) => f.mode === 'warn' && f.rule !== 'CHECK-1').length;
   if (warnings) lines.push('', `${warnings} other warning${warnings === 1 ? '' : 's'}: run "guardrails check" to see them.`);
-  lines.push('', report.ok ? 'Ready: commit these files.' : `To finish: ${fixes.join(' ')}`);
-  return { ok: report.ok, lines, remedies: fixes };
+  // "Ready" is only true when the hooks and CI have something to run.
+  const ready = report.ok && !opts.install;
+  lines.push('', ready ? 'Ready: commit these files.' : report.ok ? `Not ready: ${opts.install} Then commit these files.` : `To finish: ${fixes.join(' ')}`);
+  return { ok: ready, lines, remedies: fixes };
 }
 
 const groupsRan = (cwd: string): string[] => {
@@ -99,7 +113,7 @@ export interface Finished extends Summary { report: Report; baselined: boolean; 
 export async function doctor(opts: { cwd: string; knip?: boolean }): Promise<Finished & { detection: Detection }> {
   const detection = detect(opts.cwd);
   const report = await run({ cwd: opts.cwd, base: null, knip: opts.knip !== false });
-  return { ...summarize(report, detection, { groups: groupsRan(opts.cwd) }), report, baselined: false, notes: [], detection };
+  return { ...summarize(report, detection, { groups: groupsRan(opts.cwd), install: installRemedy(opts.cwd) }), report, baselined: false, notes: [], detection };
 }
 
 /** After init writes: record the baseline (never as an agent), run every check and explain the outcome. */
@@ -123,6 +137,6 @@ export async function finishInit(opts: FinishOptions): Promise<Finished> {
     }
   }
   const report = await run({ cwd: opts.cwd, base: null, knip });
-  const summary = summarize(report, opts.detection, { groups: groupsRan(opts.cwd), remedies: opts.remedies });
+  const summary = summarize(report, opts.detection, { groups: groupsRan(opts.cwd), remedies: opts.remedies, install: installRemedy(opts.cwd) });
   return { ...summary, report, baselined, notes };
 }

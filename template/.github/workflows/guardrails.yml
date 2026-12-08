@@ -1,5 +1,5 @@
-# Install the package as a devDependency: npm i -D -E @ws42ca/guardrails
-# npx --no-install guardrails uses the version pinned in your lockfile.
+# guardrails init adds @ws42ca/guardrails as an exact devDependency; run your install command once and commit the lockfile.
+# The jobs call the installed copy by path, so they never resolve to another package named "guardrails".
 # Optional holdout/CodeQL jobs are omitted; see the README of @ws42ca/guardrails.
 name: Guardrails
 on:
@@ -16,9 +16,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - uses: actions/setup-node@v4
-        with: { node-version: '20', cache: npm }
-      - run: npm ci
+      {{NODE_SETUP}}
+      - run: {{INSTALL}}
       - name: guardrails check
         env:
           GUARDRAILS_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
@@ -29,13 +28,13 @@ jobs:
         run: |
           set -o pipefail
           ARGS="$CLOCK"; [ -n "$BASE" ] && ARGS="$ARGS --base $BASE $FAILBASE"
-          npx --no-install guardrails report --format json $ARGS > guardrails-report.json || true
-          npx --no-install guardrails report --format markdown $ARGS >> "$GITHUB_STEP_SUMMARY" || true
-          npx --no-install guardrails check $ARGS
+          {{GR}} report --format json $ARGS > guardrails-report.json || true
+          {{GR}} report --format markdown $ARGS >> "$GITHUB_STEP_SUMMARY" || true
+          {{GR}} check $ARGS
       # Test-suite audit for the job summary (the check above already gates SUITE-1..6 when testSuite is enabled).
       - name: test-suite report
         if: always()
-        run: npx --no-install guardrails check-tests >> "$GITHUB_STEP_SUMMARY" || true
+        run: {{GR}} check-tests >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: guardrails-report, path: './guardrails-report.json', retention-days: 14 }
@@ -46,9 +45,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - uses: actions/setup-node@v4
-        with: { node-version: '20', cache: npm }
-      - run: npm ci
+      {{NODE_SETUP}}
+      - run: {{INSTALL}}
       - uses: actions/cache@v4
         with:
           path: ./node_modules/.cache/guardrails/stryker-incremental.json
@@ -58,8 +56,8 @@ jobs:
         env:
           GUARDRAILS_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
-          npx --no-install guardrails report --only mutation --mutation --base origin/${{ github.base_ref }} --format markdown >> "$GITHUB_STEP_SUMMARY" || true
-          npx --no-install guardrails check --only mutation --mutation --base origin/${{ github.base_ref }}
+          {{GR}} report --only mutation --mutation --base origin/${{ github.base_ref }} --format markdown >> "$GITHUB_STEP_SUMMARY" || true
+          {{GR}} check --only mutation --mutation --base origin/${{ github.base_ref }}
   secrets:
     # SEC-1: secrets in the repo or the PR history block. Gitleaks CLI image (the action needs a licence for orgs).
     runs-on: ubuntu-latest

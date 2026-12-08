@@ -1,28 +1,43 @@
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmdirSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmdirSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { CheckContext, CheckOutput, Metric, Violation } from '../types.js';
 import { inventory, type TestCase } from '../inventory.js';
 import { diffAgainst, git, isHelperFile, isTestFile, mergeBase, readText, showAt, violation } from '../util.js';
 import { runCommand } from './run.js';
+import { batchArgs, quoteArg, unsafeArg } from './exec.js';
 import { LEGACY_LABELS, hasLabel } from '../labels.js';
 
 interface Assertion { title: string; status: string }
 interface VitestJson { testResults?: { name: string; assertionResults?: Assertion[] }[] }
 
-/** Vitest reports it.each titles with values filled in; turn an inventory title into a matcher. */
+/** Vitest reports it.each titles with values filled in; turn an inventory title into a matcher. A filled-in value can hold a newline (a file body, say), so placeholders match across lines. */
 export function titleMatcher(title: string): RegExp {
   const esc = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^${esc.replace(/%[sdifjoO#%]|\\\$\\\{\\\}|\\\$[a-zA-Z_.]+/g, '.*')}$`);
+  return new RegExp(`^${esc.replace(/%[sdifjoO#%]|\\\$\\\{\\\}|\\\$[a-zA-Z_.]+/g, '.*')}$`, 's');
 }
 
-function results(file: string, cwd: string): Map<string, Assertion[]> {
+const slashes = (p: string): string => p.split('\\').join('/');
+
+/** Vitest writes forward-slash names; cwd may use backslashes, short (8.3) names or another case on Windows. */
+export function parseResults(file: string, cwd: string): Map<string, Assertion[]> {
   const out = new Map<string, Assertion[]>();
   if (!existsSync(file)) return out;
   const j = JSON.parse(readFileSync(file, 'utf8')) as VitestJson;
+  const roots = [cwd];
+  try { roots.push(realpathSync.native(cwd)); } catch { /* cwd may not exist on disk */ }
+  const ci = process.platform === 'win32';
   for (const r of j.testResults ?? []) {
-    const rel = r.name.startsWith(cwd) ? r.name.slice(cwd.length + 1) : r.name;
-    out.set(rel.split('\\').join('/'), r.assertionResults ?? []);
+    const name = slashes(r.name);
+    let rel = name;
+    for (const root of roots.map((x) => slashes(x).replace(/\/+$/, ''))) {
+      const hit = ci ? name.toLowerCase().startsWith(`${root.toLowerCase()}/`) : name.startsWith(`${root}/`);
+      if (hit) {
+        rel = name.slice(root.length + 1);
+        break;
+      }
+    }
+    out.set(rel, r.assertionResults ?? []);
   }
   return out;
 }
@@ -94,18 +109,32 @@ export function checkFailsOnBase(ctx: CheckContext): CheckOutput {
       mkdirSync(dirname(join(wt, f)), { recursive: true });
       cpSync(join(ctx.cwd, f), join(wt, f));
     }
-    const files = [...new Set(targets.map((t) => t.file))];
+    // File names come from the PR: quote them for the shell (never JSON.stringify) and batch them under the command-line limit.
+    const refused = new Set<string>();
+    const files = [...new Set(targets.map((t) => t.file))].filter((f) => {
+      if (!unsafeArg(f)) return true;
+      refused.add(f);
+      v.push(violation('TEST-11', f, 'has a name guardrails cannot pass safely to the test command on this platform. Rename the file.', 'unsafe-name'));
+      return false;
+    });
     const run = (dir: string, name: string) => {
-      const out = join(tmp, `${name}.json`);
-      runCommand(`${cfg.tests.command} --reporter=json --outputFile=${JSON.stringify(out)} ${files.map((f) => JSON.stringify(f)).join(' ')}`, dir, { GUARDRAILS_CLOCK_SHIFT_YEARS: '' });
-      return results(out, dir);
+      const merged = new Map<string, Assertion[]>();
+      batchArgs(files).forEach((batch, i) => {
+        const out = join(tmp, i ? `${name}-${i}.json` : `${name}.json`);
+        runCommand(`${cfg.tests.command} --reporter=json --outputFile=${JSON.stringify(out)} ${batch.map((f) => quoteArg(f)).join(' ')}`, dir, { GUARDRAILS_CLOCK_SHIFT_YEARS: '' });
+        for (const [k, a] of parseResults(out, dir)) merged.set(k, a);
+      });
+      return merged;
     };
     const onBase = run(wt, 'base');
     const onHead = run(ctx.cwd, 'head');
+    // Head ran but base returned nothing: a crashed or unreadable base run, which must not count as "fails on base".
+    if (onBase.size === 0 && onHead.size > 0) throw new Error('the base-branch test run produced no results, so TEST-11 could not compare it');
     const characterization = hasLabel(ctx.labels, cfg.labels.characterization, LEGACY_LABELS.characterization);
     let failedOnBase = 0;
     let guards = 0;
     for (const { file, test } of targets) {
+      if (refused.has(file)) continue;
       const m = titleMatcher(test.title);
       const baseRes = (onBase.get(file) ?? []).filter((a) => m.test(a.title));
       const headRes = (onHead.get(file) ?? []).filter((a) => m.test(a.title));

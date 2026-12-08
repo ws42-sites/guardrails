@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { init, type InitNotes } from '../src/init.js';
-import { finishInit } from '../src/summary.js';
+import { finishInstalled } from './helpers/installed.js';
 import { fresh } from './helpers/fresh-repo.js';
 
 beforeEach(() => {
@@ -80,7 +80,7 @@ it.each(FIXTURES)('INIT-02 one init command ends green on %s', async (_name, fx)
   const dir = fresh(fx.files);
   const notes: InitNotes = { remedies: [] };
   init({ cwd: dir, owner: '@o', notes });
-  const done = await finishInit({ cwd: dir, knip: false, detection: notes.detection, remedies: notes.remedies });
+  const done = await finishInstalled({ cwd: dir, knip: false, detection: notes.detection, remedies: notes.remedies });
   const rules = done.report.findings.filter((f) => !f.known && f.mode === 'block').map((f) => `${f.rule} ${f.file} ${f.message}`);
   const check1 = done.report.findings.filter((f) => f.rule === 'CHECK-1').map((f) => f.mode);
   expect({

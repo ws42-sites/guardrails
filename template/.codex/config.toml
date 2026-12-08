@@ -3,7 +3,7 @@
 
 [mcp_servers.guardrails]
 command = "npx"
-args = ["--no-install", "guardrails-mcp"]
+args = ["--no-install", "-p", "@ws42ca/guardrails", "guardrails-mcp"]
 
 # Mark Codex's shell as an agent so human-only commands (journeys approve/draft) refuse.
 [shell_environment_policy.set]

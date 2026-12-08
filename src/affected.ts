@@ -1,14 +1,14 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GuardrailsConfig } from './config.js';
-import { git, isE2eFile, isSkippedPath, isTestFile, listFiles, matchesAny, mergeBase, readText } from './util.js';
+import { git, isAlwaysSkipped, isE2eFile, isSkippedPath, isTestFile, listFiles, matchesAny, mergeBase, readText } from './util.js';
 
 export interface Affected { all: boolean; reason?: string; changed: string[]; tests: string[]; e2e: string[] }
 
 /** Files changed vs merge-base(base, HEAD), including uncommitted and untracked ones. */
 export function changedFiles(cwd: string, base: string): string[] {
   const mb = mergeBase(cwd, base);
-  const out = new Set(git(cwd, ['diff', '--name-only', '--no-renames', mb]).split('\n').filter((f) => f && !isSkippedPath(f)));
+  const out = new Set(git(cwd, ['diff', '--name-only', '--no-renames', mb]).split('\n').filter((f) => f && !isAlwaysSkipped(f)));
   for (const f of git(cwd, ['ls-files', '--others', '--exclude-standard']).split('\n').filter((f) => f && !isSkippedPath(f))) out.add(f);
   return [...out];
 }
@@ -35,7 +35,12 @@ export async function affectedTests(cwd: string, cfg: GuardrailsConfig, base: st
     baseDir: cwd, doNotFollow: { path: 'node_modules' }, tsPreCompilationDeps: true,
     ...(tsConfig ? { tsConfig: { fileName: join(cwd, tsConfig) } } : {}),
   } as never);
-  const modules = (result.output as unknown as { modules: { source: string; dependencies: { resolved: string }[] }[] }).modules;
+  const modules = (result.output as unknown as { modules: { source: string; dependencies: { module?: string; resolved: string; couldNotResolve?: boolean }[] }[] }).modules;
+  // An import the graph cannot resolve (a tsconfig paths alias, a bundler alias) hides which tests reach a changed file, so run everything.
+  for (const m of modules) {
+    const gap = m.dependencies.find((d) => d.couldNotResolve);
+    if (gap) return { all: true, reason: `${m.source} imports ${gap.module ?? gap.resolved}, which could not be resolved`, changed, tests, e2e: e2eFiles };
+  }
   const deps = new Map(modules.map((m) => [m.source, m.dependencies.map((d) => d.resolved)]));
   const hit = new Set(changed);
   const memo = new Map<string, boolean>();

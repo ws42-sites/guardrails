@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { z } from 'zod';
-import { CONFIG_FILE, loadConfig, type GuardrailsConfig } from './config.js';
+import { CONFIG_FILE, loadConfig, parseConfig, type GuardrailsConfig } from './config.js';
 import { listFiles, matchesAny, readText } from './util.js';
 import { routeOf } from './checks/journeys.js';
 
@@ -95,15 +95,21 @@ export function heuristicDrafts(routes: string[], max: number): Record<string, J
   return out;
 }
 
+/** Drop drafts whose ID the repo's journeys.idPattern would reject, so one bad ID cannot sink the whole batch. */
+const matchingIds = (drafts: Record<string, JourneyDraft>, pattern: string): Record<string, JourneyDraft> => {
+  const re = new RegExp(pattern);
+  return Object.fromEntries(Object.entries(drafts).filter(([id]) => re.test(id)));
+};
+
 export async function draftJourneys(cwd: string, opts: { env?: NodeJS.ProcessEnv; fetch?: Fetch; dryRun?: boolean } = {}): Promise<{ drafts: Record<string, JourneyDraft>; via: string; context: ReturnType<typeof draftContext> }> {
   const cfg = loadConfig(cwd);
   const env = opts.env ?? process.env;
   const ctx = draftContext(cwd, cfg);
   const max = cfg.journeys.draft.max;
   // A dry run is a free preview: it never calls a model, even when an API key is set.
-  if (opts.dryRun) return { drafts: heuristicDrafts(ctx.routes, max), via: 'heuristic preview (--dry-run makes no model call)', context: ctx };
+  if (opts.dryRun) return { drafts: matchingIds(heuristicDrafts(ctx.routes, max), cfg.journeys.idPattern), via: 'heuristic preview (--dry-run makes no model call)', context: ctx };
   const res = await llm(prompt(ctx, max), cfg, env, opts.fetch ?? (globalThis.fetch as unknown as Fetch));
-  if (!res) return { drafts: heuristicDrafts(ctx.routes, max), via: 'heuristic (no GEMINI_API_KEY or OPENAI_API_KEY)', context: ctx };
+  if (!res) return { drafts: matchingIds(heuristicDrafts(ctx.routes, max), cfg.journeys.idPattern), via: 'heuristic (no GEMINI_API_KEY or OPENAI_API_KEY)', context: ctx };
   const idRe = new RegExp(cfg.journeys.idPattern);
   const drafts: Record<string, JourneyDraft> = {};
   for (const j of LlmOut.parse(res.raw).journeys.slice(0, max)) {
@@ -116,10 +122,13 @@ export async function draftJourneys(cwd: string, opts: { env?: NodeJS.ProcessEnv
 
 function editConfig(cwd: string, edit: (raw: Record<string, any>) => void): void {
   const p = join(cwd, CONFIG_FILE);
-  const raw = JSON.parse(readFileSync(p, 'utf8'));
+  const original = readFileSync(p, 'utf8');
+  const raw = JSON.parse(original);
   edit(raw);
+  // Validate the edited object before it touches disk: a rejected draft must never leave the locked config broken.
+  parseConfig(raw);
   writeFileSync(p, `${JSON.stringify(raw, null, 2)}\n`);
-  loadConfig(cwd); // validate; throws ConfigError if the edit broke it
+  try { loadConfig(cwd); } catch (error) { writeFileSync(p, original); throw error; } // the merged sources can still reject it
 }
 
 /** Agents (GUARDRAILS_AGENT set by the hook settings) may not add or approve journeys. */

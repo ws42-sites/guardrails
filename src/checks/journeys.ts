@@ -5,6 +5,7 @@ import type { CheckContext, CheckOutput, JourneyRow, Metric, Violation } from '.
 import { diffAgainst, isE2eFile, isProductFile, listFiles, matchesAny, mergeBase, readText, showAt, violation } from '../util.js';
 import { generatedRuntime, generatedSpec, journeyData } from '../cuj-generate.js';
 import { indexTests } from './tests.js';
+import { stripComments } from '../strip-comments.js';
 import { LEGACY_LABELS, hasLabel } from '../labels.js';
 
 export const isJourneyEnforced = (journey: { approved?: boolean; provenance?: string }): boolean => journey.approved === true || journey.provenance === 'client-provided';
@@ -13,21 +14,44 @@ type Journey = GuardrailsConfig['journeys']['items'][string];
 
 const idSource = (cfg: GuardrailsConfig) => cfg.journeys.idPattern.replace(/^\^|\$$/g, '');
 
-/** Journey e2e tests: test()/test.describe()/it()/describe() calls whose title starts with a journey ID. */
+/** Blanks the inside of every string literal (same length), so a match can only start at real code. */
+function maskStrings(src: string): string {
+  let out = '';
+  for (let i = 0; i < src.length;) {
+    const c = src[i];
+    if (c !== '"' && c !== "'" && c !== '`') { out += c; i++; continue; }
+    let j = i + 1;
+    while (j < src.length && src[j] !== c && (c === '`' || src[j] !== '\n')) j += src[j] === '\\' ? 2 : 1;
+    j = Math.min(j, src.length);
+    out += c + src.slice(i + 1, j).replace(/[^\r\n]/g, ' ') + (j < src.length ? c : '');
+    i = j + 1;
+  }
+  return out;
+}
+
+/**
+ * Journey e2e tests: test()/test.describe()/it()/describe() calls whose title starts with a journey ID.
+ * Comments and string contents never count, and skipped, fixme and only calls are not tests that run the journey.
+ */
 export function e2eTests(cfg: GuardrailsConfig, cwd: string, files: string[]): Map<string, { file: string; line: number }[]> {
-  const re = new RegExp(`\\b(?:test|it|describe)(?:\\.(?:describe|only|skip|fixme|slow|serial))*\\(\\s*(['"\`])(${idSource(cfg)})\\b`, 'g');
+  const call = /\b(?:test|it|describe)(?:\.(?:describe|slow|serial))*\(\s*(['"`])/g;
+  const title = new RegExp(`^(${idSource(cfg)})\\b`);
   const out = new Map<string, { file: string; line: number }[]>();
   for (const f of files.filter((x) => isE2eFile(cfg, x))) {
-    const src = readText(cwd, f);
-    for (const m of src.matchAll(re)) {
+    const src = stripComments(readText(cwd, f));
+    for (const m of maskStrings(src).matchAll(call)) {
+      const id = title.exec(src.slice((m.index as number) + m[0].length))?.[1];
+      if (!id) continue;
       const line = src.slice(0, m.index).split('\n').length;
-      out.set(m[2], [...(out.get(m[2]) ?? []), { file: f, line }]);
+      out.set(id, [...(out.get(id) ?? []), { file: f, line }]);
     }
   }
   return out;
 }
 
-interface PwSpec { title: string; ok: boolean }
+interface PwSpec { title: string; ok: boolean; tests?: { status?: string; results?: { status?: string }[] }[] }
+/** A spec that was skipped everywhere never ran the journey, whatever Playwright's ok says. */
+const ranNowhere = (sp: PwSpec): boolean => !!sp.tests?.length && sp.tests.every((t) => t.status === 'skipped' || (!!t.results?.length && t.results.every((r) => r.status === 'skipped')));
 interface PwSuite { title: string; specs?: PwSpec[]; suites?: PwSuite[] }
 /** Pass/fail per journey ID from a Playwright JSON report. */
 export function e2eResults(cfg: GuardrailsConfig, cwd: string): Map<string, boolean> {
@@ -38,7 +62,7 @@ export function e2eResults(cfg: GuardrailsConfig, cwd: string): Map<string, bool
   const walk = (s: PwSuite, path: string) => {
     for (const sp of s.specs ?? []) {
       const id = re.exec(`${path} ${sp.title}`)?.[0];
-      if (id) out.set(id, (out.get(id) ?? true) && sp.ok);
+      if (id) out.set(id, (out.get(id) ?? true) && sp.ok && !ranNowhere(sp));
     }
     for (const c of s.suites ?? []) walk(c, `${path} ${c.title}`);
   };

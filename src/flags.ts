@@ -1,14 +1,15 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import type { CheckContext, CheckOutput, Violation } from './types.js';
 import { mergeBase, showAt, violation } from './util.js';
 import { LEGACY_LABELS, hasLabel } from './labels.js';
+import { joinInside } from './safe-path.js';
 
 export interface Flag { id: string; specId: string; file: string; reason: string; createdAt: string; by?: string }
 export interface FlagFile { version: 1; flags: Flag[] }
 
 export function readFlags(cwd: string, file: string): FlagFile {
-  const p = join(cwd, file);
+  const p = joinInside(cwd, file);
   if (!existsSync(p)) return { version: 1, flags: [] };
   const raw = readFileSync(p, 'utf8').trim();
   if (!raw) return { version: 1, flags: [] };
@@ -22,7 +23,7 @@ export function addFlag(cwd: string, file: string, input: { specId: string; file
   const data = readFlags(cwd, file);
   const flag: Flag = { id: `F${data.flags.length + 1}`, specId: input.specId, file: input.file, reason: input.reason.trim(), createdAt: now.toISOString(), by: input.by };
   data.flags.push(flag);
-  const p = join(cwd, file);
+  const p = joinInside(cwd, file);
   mkdirSync(dirname(p), { recursive: true });
   writeFileSync(p, `${JSON.stringify(data, null, 2)}\n`);
   return flag;

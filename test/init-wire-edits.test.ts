@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { init, type InitNotes } from '../src/init.js';
 import { collect } from '../src/runner.js';
 import { stripComments } from '../src/strip-comments.js';
-import { finishInit } from '../src/summary.js';
+import { finishInstalled } from './helpers/installed.js';
 import { fresh } from './helpers/fresh-repo.js';
 
 beforeEach(() => {
@@ -24,7 +24,7 @@ const JEST_PKG = pkg({ devDependencies: { jest: '^29.0.0' } });
 async function initAndFinish(dir: string) {
   const notes: InitNotes = { remedies: [] };
   init({ cwd: dir, owner: '@o', notes });
-  return { notes, done: await finishInit({ cwd: dir, knip: false, detection: notes.detection, remedies: notes.remedies }) };
+  return { notes, done: await finishInstalled({ cwd: dir, knip: false, detection: notes.detection, remedies: notes.remedies }) };
 }
 
 // A setup file that already calls hasAssertions() is not enough: the config must really load it, and a commented-out key loads nothing.
@@ -81,6 +81,9 @@ const SHAPES: [string, Record<string, string>, string[], string[]][] = [
   // Per-package configs own their packages' tests, so each gets the setup and no root config is added.
   ['a monorepo with per-package Vitest configs', {
     'package.json': pkg({ private: true, workspaces: ['packages/*'], devDependencies: { vitest: '^2.0.0' } }),
+    // TEST-9 only counts a package's own config, so each package is a real one with its own package.json.
+    'packages/a/package.json': pkg({ name: 'a' }),
+    'packages/b/package.json': pkg({ name: 'b' }),
     'packages/a/src/a.test.ts': VITEST_TEST,
     'packages/a/vitest.config.ts': NESTED_CFG,
     'packages/b/src/b.test.ts': VITEST_TEST,
@@ -123,7 +126,7 @@ it('REPORT-01 a Python-only repo is not told a checker crashed, and init leaves 
   const dir = fresh({ 'pyproject.toml': '[project]\nname = "demo"\n', 'src/app.py': 'def add(a, b):\n    return a + b\n' });
   const notes: InitNotes = { remedies: [] };
   init({ cwd: dir, owner: '@o', notes });
-  const done = await finishInit({ cwd: dir, knip: true, detection: notes.detection });
+  const done = await finishInstalled({ cwd: dir, knip: true, detection: notes.detection });
   const cfg = JSON.parse(read(dir, 'guardrails.config.json')) as { architecture: { entries: string[] } };
   expect({ entries: cfg.architecture.entries, crashed: done.lines.some((l) => /knip|crashed/i.test(l)), ok: done.ok }).toEqual({ entries: [], crashed: false, ok: true });
 }, 60_000);

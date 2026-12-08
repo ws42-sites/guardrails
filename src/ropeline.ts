@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import type { GuardrailsConfig } from './config.js';
 import type { TestCase } from './inventory.js';
-import { filesAt, fingerprint, isSkippedPath } from './util.js';
+import { filesAt, fingerprint, isAlwaysSkipped } from './util.js';
 
 /**
  * Tests in Rust, Python and Go are read by the ropeline binary (the Rust engine), which never runs
@@ -67,6 +67,11 @@ export interface RopelineTest {
   assertions: number;
   matchers: string[];
   each: boolean;
+  /** Disabled (#[ignore], t.Skip, pytest skip, cfg'd out) or focused: the binary prints both. */
+  skipped?: boolean;
+  focused?: boolean;
+  /** Rows of a literal parametrize list or Go table, when the binary counts them. */
+  cases?: number | null;
   hash: string;
 }
 export interface RopelineFile { path: string; language: string; syntax_error: boolean; truncated: boolean; tests: RopelineTest[] }
@@ -90,7 +95,7 @@ function toCase(t: RopelineTest, language: Bridged, cfg: GuardrailsConfig): Test
   let malformedId: string | null = null;
   if (t.spec && t.spec_source === 'name') specId = pattern.test(t.spec) && cfg.specs.items[t.spec] ? t.spec : null;
   else if (t.spec) (pattern.test(t.spec) ? (specId = t.spec) : (malformedId = t.spec));
-  return { title: [...t.suites, t.title].join(SEPARATOR[language]), specId, malformedId, line: t.line, expects: t.assertions, matchers: t.matchers, each: t.each, hash: t.hash };
+  return { title: [...t.suites, t.title].join(SEPARATOR[language]), specId, malformedId, line: t.line, expects: t.assertions, matchers: t.matchers, each: t.each, ...(typeof t.cases === 'number' ? { cases: t.cases } : {}), skipped: t.skipped === true, focused: t.focused === true, hash: t.hash };
 }
 
 /** One raw `ropeline tests` read, with every field the binary prints (spec_source included). */
@@ -169,7 +174,7 @@ export function readBridged(cwd: string, cfg: GuardrailsConfig, files: string[])
  */
 export function readBridgedAt(cwd: string, cfg: GuardrailsConfig, ref: string): BridgeRead | { error: string } | null {
   // The same files listFiles offers at head, so base and head compare like with like.
-  const candidates = filesAt(cwd, ref).filter((f) => bridgedLanguage(f) && !f.includes('\n') && !isSkippedPath(f));
+  const candidates = filesAt(cwd, ref).filter((f) => bridgedLanguage(f) && !f.includes('\n') && !isAlwaysSkipped(f));
   const bin = candidates.length ? ropelineBinary() : null;
   if (!bin) return null;
   const tmp = mkdtempSync(join(tmpdir(), 'guardrails-ropeline-'));

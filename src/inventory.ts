@@ -11,6 +11,11 @@ export interface TestCase {
   expects: number;
   matchers: string[];
   each: boolean;
+  /** Rows in a literal it.each / parametrize / table, when known. Fewer rows on head is lost coverage (TEST-7). */
+  cases?: number;
+  /** Bridged languages only: the test is disabled (#[ignore], t.Skip, pytest skip, cfg'd out) or focused. */
+  skipped?: boolean;
+  focused?: boolean;
   /** Hash of the test's source text: a changed test keeps its title but changes hash. */
   hash: string;
 }
@@ -23,6 +28,12 @@ export interface Inventory {
 const TEST_FNS = new Set(['it', 'test']);
 const SUITE_FNS = new Set(['describe', 'suite']);
 const ID_LIKE = /^\[?([A-Za-z][\w]*-\d+)\]?[\s:]/;
+
+/** Rows of a literal `it.each([...])(...)` table, or undefined when the data is not a literal array. */
+function eachRows(callee: TSESTree.Node): number | undefined {
+  const first = callee.type === 'CallExpression' ? callee.arguments[0] : undefined;
+  return first?.type === 'ArrayExpression' ? first.elements.length : undefined;
+}
 
 function baseName(callee: TSESTree.Node): { name: string; each: boolean } | null {
   // it(...), it.only(...), it.each(table)(...), test.concurrent.each(t)(...)
@@ -119,6 +130,7 @@ export function inventory(source: string, idPattern: string, file = 'test.ts'): 
           expects: acc.expects,
           matchers: acc.matchers,
           each: b.each,
+          ...(b.each && eachRows(node.callee) !== undefined ? { cases: eachRows(node.callee) } : {}),
           hash: createHash('sha1').update(source.slice(node.range[0], node.range[1])).digest('hex').slice(0, 12),
         });
         return;
@@ -141,4 +153,18 @@ export const MATCHER_STRENGTH: Record<string, number> = {
   toMatchObject: 1, toContain: 1, toContainEqual: 1, toHaveBeenCalled: 1, toHaveBeenCalledTimes: 1,
   toBeTruthy: 0, toBeFalsy: 0, toBeDefined: 0,
 };
+// Python unittest, Go testify and Rust names (what ropeline prints), ranked like the Jest ones above.
+// A bare `assert` shape (`assert@const` for a literal or `or True` condition, `assert@truthy`, `assert@compare`)
+// is ranked by its exact name, since matcherName would cut it back to `assert`.
+Object.assign(MATCHER_STRENGTH, {
+  assertEqual: 3, assertIs: 3, assertAlmostEqual: 3, assertCountEqual: 3, assertDictEqual: 3, assertListEqual: 3, assertSequenceEqual: 3,
+  assertNotEqual: 2, assertIsNone: 2, assertRaises: 2, assertRaisesRegex: 2, assertGreater: 2, assertLess: 2, assertRegex: 2, assertIsInstance: 2,
+  assertIn: 1, assertNotIn: 1, assertIsNot: 1,
+  assertTrue: 0, assertFalse: 0, assertIsNotNone: 0,
+  Equal: 3, EqualValues: 3, JSONEq: 3, Nil: 2, Error: 2, ErrorIs: 2, Len: 2, NoError: 1, Contains: 1, Empty: 1,
+  True: 0, False: 0, NotNil: 0, NotEmpty: 0,
+  assert_eq: 3, assert_ne: 2, assert_matches: 1,
+  'assert@compare': 3, 'assert@truthy': 1, 'assert@const': 0,
+});
+export const matcherRank = (m: string): number => MATCHER_STRENGTH[m] ?? MATCHER_STRENGTH[matcherName(m).replace(/!$/, '')] ?? 2;
 export const matcherName = (m: string): string => m.split('@')[0].split('.').filter((p) => p !== 'not').pop() ?? m;

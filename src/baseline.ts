@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import type { Violation } from './types.js';
+import { joinInside } from './safe-path.js';
 
 export interface BaselineEntry { rule: string; file: string; fingerprint: string; message?: string }
 export interface Baseline { version: 1; entries: BaselineEntry[] }
@@ -8,7 +9,7 @@ export interface Baseline { version: 1; entries: BaselineEntry[] }
 export const key = (e: { rule: string; fingerprint: string }): string => `${e.rule}:${e.fingerprint}`;
 
 export function readBaseline(cwd: string, file: string): Baseline {
-  const p = join(cwd, file);
+  const p = joinInside(cwd, file);
   if (!existsSync(p)) return { version: 1, entries: [] };
   const b = JSON.parse(readFileSync(p, 'utf8')) as Baseline;
   return { version: 1, entries: b.entries ?? [] };
@@ -36,7 +37,7 @@ export function ratchet(old: Baseline, current: Violation[], init: boolean, rule
 }
 
 export function writeBaseline(cwd: string, file: string, b: Baseline): void {
-  const p = join(cwd, file);
+  const p = joinInside(cwd, file);
   mkdirSync(dirname(p), { recursive: true });
   writeFileSync(p, `${JSON.stringify(b, null, 2)}\n`);
 }
