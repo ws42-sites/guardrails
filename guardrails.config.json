@@ -445,6 +445,10 @@
       "SCAN-03": {
         "tier": "T2",
         "behaviour": "Spec IDs already used in tests and existing e2e tests become spec and draft journey proposals"
+      },
+      "ASSET-01": {
+        "tier": "T2",
+        "behaviour": "the owner case: a removed chat feature leaves 20 dead avatars"
       }
     }
   },

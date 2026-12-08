@@ -10,6 +10,7 @@ import { checkSetup } from './checks/setup.js';
 import { checkTests } from './checks/tests.js';
 import { checkLint } from './checks/lint.js';
 import { checkArch } from './checks/arch.js';
+import { checkAssets } from './checks/assets.js';
 import { checkClock } from './checks/clock.js';
 import { checkMutation } from './checks/mutation.js';
 import { checkGaming } from './checks/gaming.js';
@@ -110,7 +111,7 @@ export async function collect(opts: RunOptions): Promise<{ ctx: CheckContext; vi
   if (want('setup')) outs.push(checkSetup(ctx, files));
   if (want('tests')) outs.push(checkTests(ctx, files));
   if (want('lint')) outs.push(await checkLint(ctx, files));
-  if (want('arch')) outs.push(await checkArch(ctx, files), checkDuplication(ctx, files));
+  if (want('arch')) outs.push(await checkArch(ctx, files), checkDuplication(ctx, files), checkAssets(ctx, files));
   if (want('gaming')) outs.push(checkGaming(ctx, files));
   if (want('flags')) outs.push(checkFlags(ctx));
   if (want('scope')) outs.push(checkScope(ctx));

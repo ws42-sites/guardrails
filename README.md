@@ -15,11 +15,12 @@ Coding agents optimise for a green build. Left alone, they delete the failing te
 - **Keeps tests honest.** Every test maps to a spec ID, risky specs must have a test, and every test must assert something. Deleting tests, removing `expect`s, loosening matchers or lowering thresholds is blocked on pull requests. New tests must fail on the base branch so they prove the change. Optional mutation testing with Stryker checks that tests catch real bugs.
 - **Catches test-gaming.** Product code that detects the test runner, exits early, overloads equality or hard-codes expected values is blocked (ARCH-7).
 - **Protects architecture and dependencies.** Import boundaries (dependency-cruiser), production reachability (knip), duplication on new code (jscpd), restricted strings, no fixtures in production, and npm registry checks on new packages (existence, age, downloads, advisories).
+- **Finds dead assets.** Images, fonts and media that no code, markup or config references any more are flagged (ARCH-9). Delete them, or list them in `assets.keep` if something outside the repo loads them.
 - **Describes the product as journeys.** Critical user journeys (CUJs) are plain-language tasks that humans approve. Approved journeys need an end-to-end test, and the CLI can generate and run Playwright tests from declarative steps.
 - **Locks the rules.** Agent hooks for Claude Code, Gemini CLI, Antigravity and Codex CLI deny edits to the config, baseline, CI files and spec-tagged tests. Agents stop and flag conflicts instead of bending tests (FLAG-1).
 - **Keeps docs and ops tidy.** One `AGENTS.md` instruction file, a top-level doc allowlist and length cap, plus opt-in standards for `RUNBOOK.md`, change-scoped CI and test-suite health.
 
-There are 50 rules. `npx guardrails explain` lists them, and `npx guardrails explain <ID>` prints why a rule exists and how to fix a finding. The same catalogue ships in the package as `RULES.md`.
+There are 51 rules. `npx guardrails explain` lists them, and `npx guardrails explain <ID>` prints why a rule exists and how to fix a finding. The same catalogue ships in the package as `RULES.md`.
 
 ## A weakened assertion
 
@@ -144,7 +145,7 @@ Global options where applicable: `--cwd <dir>`, `--base <ref>`, `--labels <a,b>`
 | `guardrails report [--format text\|json\|markdown] [--report <file>]` | Run checks and print a report (exit `0`), or re-render a saved JSON `--report` without re-running |
 | `guardrails baseline [--force]` | Create or ratchet `.guardrails/baseline.json` (only shrinks unless `--force`) |
 | `guardrails specs [--format json]` | Print spec matrix: ID, tier, test count and behaviour |
-| `guardrails explain [ID]` | List all 50 rules, or explain one (exit `2` if unknown) |
+| `guardrails explain [ID]` | List all 51 rules, or explain one (exit `2` if unknown) |
 | `guardrails validate-test <ID> [--file f] [--lines n] [--base ref]` | Pre-flight check before writing a test (exit `1` on problems, `2` if `<ID>` missing) |
 | `guardrails flag <ID> "<reason>" [--file f]` | Record a spec/test conflict (`reason` ≥ 10 chars) in `.guardrails/flags.json` (blocks merge via FLAG-1) |
 | `guardrails mutants [--base ref] [--mutate globs]` | Recompute surviving Stryker mutants for changed files (JSON) |
