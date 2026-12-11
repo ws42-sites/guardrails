@@ -25,10 +25,24 @@ export function collectRoutes(cwd: string, cfg: GuardrailsConfig, files = listFi
   return [...out].sort();
 }
 
+/** Obvious credentials never leave the machine: key=value lines, well-known token shapes and PEM blocks. */
+export function redactSecrets(text: string): string {
+  return text
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[redacted]')
+    .replace(/(\b[A-Za-z0-9_.-]*(?:secret|password|passwd|token|api[_-]?key|private[_-]?key|credential)[A-Za-z0-9_.-]*\s*[:=]\s*)[^\n]+/gi, '$1[redacted]')
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\b(?:sk|ghp|gho|ghs|xox[abp])[-_][A-Za-z0-9_-]{16,}|\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/g, '[redacted]');
+}
+
+/** What a model call would upload and where, for the notice shown before the owner agrees. */
+export function uploadNotice(ctx: { docs: string[] }, env: NodeJS.ProcessEnv): string | null {
+  const to = env.GEMINI_API_KEY ? 'Gemini (generativelanguage.googleapis.com)' : env.OPENAI_API_KEY ? 'OpenAI (api.openai.com)' : null;
+  return to ? `journeys draft will send these files (secrets redacted) plus routes and spec text to ${to}: ${ctx.docs.join(', ') || '(no docs)'}` : null;
+}
+
 export function draftContext(cwd: string, cfg: GuardrailsConfig, files = listFiles(cwd)) {
-  const docs = files.filter((f) => /(^|\/)(README|BRIEF|PROPOSAL)[^/]*\.md$/i.test(f) || /^docs\/(proposal|brief|design)?.*\.md$/i.test(f)).slice(0, 12);
+  const docs = files.filter((f) => /(^|\/)(README|BRIEF|PROPOSAL)[^/]*\.md$/i.test(f) || /^docs\/(?:.*\/)?(?:proposal|brief|design)[^/]*\.md$/i.test(f)).slice(0, 12);
   let budget = 24_000;
-  const text = docs.map((f) => { const t = readText(cwd, f).slice(0, Math.max(0, budget)); budget -= t.length; return `--- ${f}\n${t}`; }).join('\n');
+  const text = docs.map((f) => { const t = redactSecrets(readText(cwd, f)).slice(0, Math.max(0, budget)); budget -= t.length; return `--- ${f}\n${t}`; }).join('\n');
   const mocks = files.filter((f) => MOCK_EXT.test(f) && /(design|mock|figma|wireframe)/i.test(f)).map((f) => f.split('/').pop() as string);
   return { docs, text, routes: collectRoutes(cwd, cfg, files), mocks, specs: Object.entries(cfg.specs.items).map(([id, s]) => `${id}: ${s.behaviour}`) };
 }
@@ -101,13 +115,17 @@ const matchingIds = (drafts: Record<string, JourneyDraft>, pattern: string): Rec
   return Object.fromEntries(Object.entries(drafts).filter(([id]) => re.test(id)));
 };
 
-export async function draftJourneys(cwd: string, opts: { env?: NodeJS.ProcessEnv; fetch?: Fetch; dryRun?: boolean } = {}): Promise<{ drafts: Record<string, JourneyDraft>; via: string; context: ReturnType<typeof draftContext> }> {
+export async function draftJourneys(cwd: string, opts: { env?: NodeJS.ProcessEnv; fetch?: Fetch; dryRun?: boolean; upload?: boolean } = {}): Promise<{ drafts: Record<string, JourneyDraft>; via: string; context: ReturnType<typeof draftContext> }> {
   const cfg = loadConfig(cwd);
   const env = opts.env ?? process.env;
   const ctx = draftContext(cwd, cfg);
   const max = cfg.journeys.draft.max;
   // A dry run is a free preview: it never calls a model, even when an API key is set.
   if (opts.dryRun) return { drafts: matchingIds(heuristicDrafts(ctx.routes, max), cfg.journeys.idPattern), via: 'heuristic preview (--dry-run makes no model call)', context: ctx };
+  // Humans only, and before any bytes leave: an agent must be refused before the owner's key is spent.
+  assertHuman(env, 'guardrails journeys draft');
+  // upload:false means the caller has not got the owner's consent to send docs; the heuristic needs no network.
+  if (opts.upload === false) return { drafts: matchingIds(heuristicDrafts(ctx.routes, max), cfg.journeys.idPattern), via: 'heuristic (docs not uploaded: pass --llm to send them to a model)', context: ctx };
   const res = await llm(prompt(ctx, max), cfg, env, opts.fetch ?? (globalThis.fetch as unknown as Fetch));
   if (!res) return { drafts: matchingIds(heuristicDrafts(ctx.routes, max), cfg.journeys.idPattern), via: 'heuristic (no GEMINI_API_KEY or OPENAI_API_KEY)', context: ctx };
   const idRe = new RegExp(cfg.journeys.idPattern);

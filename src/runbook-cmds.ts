@@ -74,11 +74,25 @@ async function sitemapPaths(baseUrl: string, timeoutMs: number, request: typeof 
   return [...paths].map((path) => base.origin + path);
 }
 
+/**
+ * Names a provider list prints: the first token of each line (tables, "NAME: Value Encrypted") and JSON "name" values.
+ * Prose that merely mentions a name, or a longer name that contains it, is not a listing.
+ */
+function listedNames(out: string): Set<string> {
+  const names = new Set<string>();
+  for (const line of out.split(/\r?\n/)) {
+    const first = /^[\s"'`*+-]*([A-Za-z_][\w.-]*)(?=[\s"'`:=,;|]|$)/.exec(line);
+    if (first) names.add(first[1]);
+    for (const m of line.matchAll(/"(?:name|key)"\s*:\s*"([^"]+)"/gi)) names.add(m[1]);
+  }
+  return names;
+}
+
 /** guardrails secrets-check: run a provider's list command and check each required name appears. Output is never printed. */
 export function secretsCheck(required: string[], listCommand: string, cwd: string): { ok: boolean; missing: string[] } {
   const r = runCommand(listCommand, cwd, {}, 120_000);
   if (r.code !== 0) return { ok: false, missing: ['(list command failed; check you are signed in to the provider)'] };
-  const out = r.stdout;
-  const missing = required.filter((n) => !new RegExp(`(^|[^A-Z0-9_])${n}([^A-Z0-9_]|$)`).test(out));
+  const listed = listedNames(r.stdout);
+  const missing = required.filter((n) => !listed.has(n));
   return { ok: missing.length === 0, missing };
 }

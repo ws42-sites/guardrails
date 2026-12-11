@@ -127,3 +127,21 @@ export const sha256 = (s: string): string => createHash('sha256').update(s).dige
 /** Content id: the same rule always gets the same id, and any edit to the fragment changes it. */
 export const proposalId = (kind: string, fragment: unknown): string => `p-${sha256(canonicalJson({ kind, fragment })).slice(0, 12)}`;
 export const stamp = (d: Draft): Proposal => ({ ...d, id: proposalId(d.kind, d.fragment) }) as Proposal;
+
+/**
+ * What a proposal is about, with the incidental text (line numbers, titles, step lists) left out, so a person's decision
+ * survives a nearby edit. A boundary is its from/to; everything else is its own id, path or glob.
+ */
+export function identityOf(p: Proposal): string {
+  switch (p.kind) {
+    case 'architecture.forbidden':
+      return `architecture.forbidden:${sha256(canonicalJson({ from: [...p.fragment.from].sort(), to: [...p.fragment.to].sort() })).slice(0, 16)}`;
+    case 'spec':
+    case 'journey':
+      return `${p.kind}:${p.fragment.id}`;
+    case 'lock.path':
+      return `lock.path:${p.fragment.path}`;
+    case 'tier':
+      return `tier:${p.fragment.tier}:${p.fragment.glob}`;
+  }
+}

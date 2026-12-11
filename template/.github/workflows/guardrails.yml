@@ -26,11 +26,12 @@ jobs:
           CLOCK: ${{ github.event_name != 'pull_request' && '--clock-shift' || '' }}
           FAILBASE: '--fails-on-base'
         run: |
-          set -o pipefail
+          # One run (the checks include full test runs), then the saved JSON is rendered twice and gates the job.
           ARGS="$CLOCK"; [ -n "$BASE" ] && ARGS="$ARGS --base $BASE $FAILBASE"
-          {{GR}} report --format json $ARGS > guardrails-report.json || true
-          {{GR}} report --format markdown $ARGS >> "$GITHUB_STEP_SUMMARY" || true
-          {{GR}} check $ARGS
+          rc=0; {{GR}} check --format json $ARGS > guardrails-report.json || rc=$?
+          {{GR}} report --report guardrails-report.json --format markdown >> "$GITHUB_STEP_SUMMARY" || true
+          {{GR}} report --report guardrails-report.json --format text || true
+          exit $rc
       # Test-suite audit for the job summary (the check above already gates SUITE-1..6 when testSuite is enabled).
       - name: test-suite report
         if: always()
@@ -55,9 +56,11 @@ jobs:
       - name: mutation (changed files in mutation tiers)
         env:
           GUARDRAILS_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          # A branch name can hold shell syntax, so it reaches the script as data, never as workflow text.
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          {{GR}} report --only mutation --mutation --base origin/${{ github.base_ref }} --format markdown >> "$GITHUB_STEP_SUMMARY" || true
-          {{GR}} check --only mutation --mutation --base origin/${{ github.base_ref }}
+          {{GR}} report --only mutation --mutation --base "origin/$BASE_REF" --format markdown >> "$GITHUB_STEP_SUMMARY" || true
+          {{GR}} check --only mutation --mutation --base "origin/$BASE_REF"
   secrets:
     # SEC-1: secrets in the repo or the PR history block. Gitleaks CLI image (the action needs a licence for orgs).
     runs-on: ubuntu-latest

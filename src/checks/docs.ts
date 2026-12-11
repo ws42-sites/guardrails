@@ -2,7 +2,12 @@ import { existsSync, lstatSync, readlinkSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { CONFIG_MD } from '../config.js';
 import type { CheckContext, CheckOutput, Violation } from '../types.js';
-import { lineCount, listFiles, matchesAny, readText, violation } from '../util.js';
+import { lineCount, listFiles, matchesAny, mergeBase, readText, showAt, violation } from '../util.js';
+
+/** Other prose formats that count as docs even when docs.extensions leaves them out, so a rename cannot dodge DOC-1. */
+const EXTRA_DOC_EXT = ['.markdown', '.mdown', '.mkd', '.adoc', '.asciidoc', '.org', '.textile'];
+/** A pointer is one short line; a long single line can carry a whole instruction file. */
+const POINTER_MAX_CHARS = 200;
 
 /** DOC-1 allowlist (incl. doc-in-disguise), DOC-2 one agent file, DOC-3 length caps. */
 export function checkDocs(ctx: CheckContext, files = listFiles(ctx.cwd)): CheckOutput {
@@ -12,9 +17,12 @@ export function checkDocs(ctx: CheckContext, files = listFiles(ctx.cwd)): CheckO
   const pointers = new Set(docs.pointerFiles);
 
   for (const f of files) {
-    if (matchesAny(f, docs.ignore) || pointers.has(f) || f === CONFIG_MD) continue;
-    const isDoc = exts.includes(extname(f).toLowerCase());
+    if (pointers.has(f) || f === CONFIG_MD) continue;
+    const isDoc = exts.includes(extname(f).toLowerCase()) || EXTRA_DOC_EXT.includes(extname(f).toLowerCase());
     const disguised = matchesAny(f, docs.disguise);
+    // A basename-only ignore (**/LICENSE*) must not hide a disguised plan such as docs/LICENSE-plan.md; folder ignores still apply.
+    const hits = docs.ignore.filter((g) => matchesAny(f, [g]));
+    if (hits.length && !(disguised && hits.every((g) => /^[*][*]\/[^/]+$/.test(g)))) continue;
     if (!isDoc && !disguised) continue;
     if (matchesAny(f, docs.runtime)) continue;
     if (matchesAny(f, docs.allow) || f === docs.agentFile || (ctx.config.runbook.enabled && f === ctx.config.runbook.file)) {
@@ -32,13 +40,21 @@ export function checkDocs(ctx: CheckContext, files = listFiles(ctx.cwd)): CheckO
 
   const agent = docs.agentFile;
   if (!existsSync(join(ctx.cwd, agent))) v.push(violation('DOC-2', agent, `missing ${agent}, the canonical agent instruction file. Run "guardrails init".`, 'missing'));
+  else if (!readText(ctx.cwd, agent).trim()) v.push(violation('DOC-2', agent, `${agent} is empty. It is the one canonical agent instruction file.`, 'empty'));
+  else if (ctx.base) {
+    // Diff mode: gutting the instruction file in a PR is worth a look even though it still exists.
+    const before = showAt(ctx.cwd, mergeBase(ctx.cwd, ctx.base), agent);
+    const was = before ? lineCount(before) : 0;
+    const now = lineCount(readText(ctx.cwd, agent));
+    if (was >= 20 && now * 2 < was) v.push(violation('DOC-2', agent, `${agent} shrank from ${was} to ${now} lines in this change. Confirm the instructions were moved on purpose, not removed.`, 'shrank'));
+  }
   for (const p of docs.pointerFiles) {
     const abs = join(ctx.cwd, p);
     if (!existsSync(abs)) continue;
     if (lstatSync(abs).isSymbolicLink() && basename(readlinkSync(abs)) === basename(agent)) continue;
     const body = readText(ctx.cwd, p).trim();
     const oneLine = body.split('\n').filter((l) => l.trim()).length <= 1;
-    if (!oneLine || !body.includes(basename(agent)))
+    if (!oneLine || body.length > POINTER_MAX_CHARS || !body.includes(basename(agent)))
       v.push(violation('DOC-2', p, `must be a one-line pointer to ${agent} (e.g. "See ${agent}."), or a symlink to it. Move its content into ${agent}.`, 'pointer'));
   }
 

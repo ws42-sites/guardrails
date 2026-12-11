@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { loadConfig, type GuardrailsConfig } from '../config.js';
+import { CONFIG_FILE, CONFIG_MD, loadConfig, type GuardrailsConfig } from '../config.js';
 import { listFiles, matchesAny } from '../util.js';
-import { readRepoText, safeWrite, sanitise } from './evidence.js';
+import { holdRoot, readRepoText, safeWrite, sanitise } from './evidence.js';
 import { PRODUCERS } from './producers.js';
 import {
-  CONFIRMATIONS_FILE, PROPOSALS_FILE, PROPOSALS_FORMAT, canonicalJson, proposalSchema, scanFileSchema, sha256, skippedSchema, stamp,
+  CONFIRMATIONS_FILE, PROPOSALS_FILE, PROPOSALS_FORMAT, canonicalJson, identityOf, proposalSchema, scanFileSchema, sha256, skippedSchema, stamp,
   type Producer, type Proposal, type ScanFile, type Skipped,
 } from './schema.js';
 
@@ -26,15 +26,17 @@ export function gitRevision(cwd: string): string {
 }
 
 /** Proposal ids a human already accepted or rejected, so a rescan does not ask again. */
-export function decided(cwd: string): { accepted: Set<string>; rejected: Set<string> } {
-  const out = { accepted: new Set<string>(), rejected: new Set<string>() };
+export function decided(cwd: string): { accepted: Set<string>; rejected: Set<string>; rejectedKeys: Set<string> } {
+  // rejectedKeys is what a rejected proposal was about (its identity), so a nearby edit that changes its id does not bring it back.
+  const out = { accepted: new Set<string>(), rejected: new Set<string>(), rejectedKeys: new Set<string>() };
   const text = readRepoText(cwd, CONFIRMATIONS_FILE);
   for (const line of (text ?? '').split('\n')) {
     if (!line.trim()) continue;
     try {
-      const e = JSON.parse(line) as { accepted?: { id?: unknown }[]; rejected?: unknown[] };
+      const e = JSON.parse(line) as { accepted?: { id?: unknown }[]; rejected?: unknown[]; rejectedKeys?: unknown[] };
       for (const a of e.accepted ?? []) if (typeof a?.id === 'string') out.accepted.add(a.id);
       for (const r of e.rejected ?? []) if (typeof r === 'string') out.rejected.add(r);
+      for (const r of e.rejectedKeys ?? []) if (typeof r === 'string') out.rejectedKeys.add(r);
     } catch {
       // A damaged line hides nothing: at worst a decided proposal is asked about again.
     }
@@ -55,15 +57,34 @@ export function inConfig(cfg: GuardrailsConfig, p: Proposal): boolean {
       return (['T1', 'T2', 'T3'] as const).some((t) => cfg.tiers[t].includes(p.fragment.glob));
     case 'architecture.forbidden': {
       const f = p.fragment;
-      return cfg.architecture.forbidden.some((r) => r.name === f.name || (sorted(r.from) === sorted(f.from) && sorted(r.to) === sorted(f.to)));
+      // Same from/to is the same boundary. A name alone is not: a rule edited in its source tool keeps its name, and the change must be offered again.
+      return cfg.architecture.forbidden.some((r) => sorted(r.from) === sorted(f.from) && sorted(r.to) === sorted(f.to));
     }
   }
 }
 
 /** Is the saved list out of date? A list saved with --all is judged against an --all scan, so rejected items do not look like change. */
-export function isStale(cwd: string, savedDigest: string): boolean {
-  return ![scanRepo(cwd), scanRepo(cwd, { all: true })].some((f) => digestOf(serialise(f)) === savedDigest);
+export function isStale(cwd: string, savedDigest: string, opts: ScanOptions = {}): boolean {
+  if (digestOf(serialise(scanRepo(cwd, opts))) === savedDigest) return false;
+  // Only a rejected proposal can make an --all scan differ from the default one, so skip the second scan when none exists.
+  if (!hasRejections(cwd)) return true;
+  return digestOf(serialise(scanRepo(cwd, { ...opts, all: true }))) !== savedDigest;
 }
+
+/** isStale for a long-lived server: the same answer, but the event loop gets a turn between producers. */
+export async function isStaleAsync(cwd: string, savedDigest: string, opts: ScanOptions = {}): Promise<boolean> {
+  if (digestOf(serialise(await scanRepoAsync(cwd, opts))) === savedDigest) return false;
+  if (!hasRejections(cwd)) return true;
+  return digestOf(serialise(await scanRepoAsync(cwd, { ...opts, all: true }))) !== savedDigest;
+}
+
+function hasRejections(cwd: string): boolean {
+  const d = decided(cwd);
+  return d.rejected.size > 0 || d.rejectedKeys.size > 0;
+}
+
+/** True when the project has guardrails.md but no guardrails.config.json: confirm only writes the JSON, so it cannot add anything there. */
+export const mdOnly = (cwd: string): boolean => existsSync(join(cwd, CONFIG_MD)) && !existsSync(join(cwd, CONFIG_FILE));
 
 export interface ScanOptions {
   /** Include proposals a human rejected before. */
@@ -73,14 +94,50 @@ export interface ScanOptions {
 
 /** Run every producer over the repo. Reads only; writes nothing. */
 export function scanRepo(cwd: string, opts: ScanOptions = {}): ScanFile {
+  const steps = scanSteps(cwd, opts);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+}
+
+/** The same scan for the MCP server: the event loop gets a turn between producers, so pings and cancellations are answered mid-scan. */
+export async function scanRepoAsync(cwd: string, opts: ScanOptions = {}): Promise<ScanFile> {
+  const steps = scanSteps(cwd, opts);
+  try {
+    let step = steps.next();
+    while (!step.done) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      step = steps.next();
+    }
+    return step.value;
+  } finally {
+    steps.return(undefined as never);
+  }
+}
+
+// One body for both drivers; it yields after the file listing and after each producer.
+function* scanSteps(cwd: string, opts: ScanOptions): Generator<void, ScanFile> {
+  // The repo root is resolved once per scan, not once per file read.
+  const release = holdRoot(cwd);
+  try {
+    return yield* scanBody(cwd, opts);
+  } finally {
+    release();
+  }
+}
+
+function* scanBody(cwd: string, opts: ScanOptions): Generator<void, ScanFile> {
   const config = loadConfig(cwd);
   const ctx = { cwd, config, files: listFiles(cwd), revision: gitRevision(cwd) };
   const seen = decided(cwd);
+  yield;
   const byId = new Map<string, Proposal>();
   const skipped: Skipped[] = [];
   const notes: string[] = [];
   let partial = false;
+  if (mdOnly(cwd)) notes.push(`This project has ${CONFIG_MD} but no ${CONFIG_FILE}, and confirm only writes ${CONFIG_FILE}. To use these proposals, add the rules you accept to ${CONFIG_MD} by hand, or create ${CONFIG_FILE} first.`);
   for (const producer of opts.producers ?? PRODUCERS) {
+    yield;
     try {
       const r = producer.run(ctx);
       for (const d of r.proposals) {
@@ -109,7 +166,7 @@ export function scanRepo(cwd: string, opts: ScanOptions = {}): ScanFile {
     }
   }
   const proposals = [...byId.values()]
-    .filter((p) => !inConfig(config, p) && !seen.accepted.has(p.id) && (opts.all || !seen.rejected.has(p.id)))
+    .filter((p) => !inConfig(config, p) && !seen.accepted.has(p.id) && (opts.all || !(seen.rejected.has(p.id) || seen.rejectedKeys.has(identityOf(p)))))
     .sort((a, b) => SOURCE_ORDER[a.source] - SOURCE_ORDER[b.source] || cmp(a.kind, b.kind) || cmp(a.id, b.id));
   const cut = (n: number, max: number, what: string) => {
     if (n <= max) return;

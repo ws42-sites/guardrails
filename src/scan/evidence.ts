@@ -12,6 +12,28 @@ function plainRel(rel: string): boolean {
   return rel.split('/').every((s) => s !== '' && s !== '.' && s !== '..');
 }
 
+// A scan resolves the repo root once. Without one in flight the root is resolved per read, as before, so a long-lived server never trusts a stale answer.
+const roots = new Map<string, { real: string; holders: number }>();
+
+/** Resolve the repo root's real path once for every read until the returned release is called. Holds nest, so overlapping scans are safe. */
+export function holdRoot(cwd: string): () => void {
+  let entry = roots.get(cwd);
+  if (!entry) {
+    try {
+      entry = { real: realpathSync.native(cwd), holders: 0 };
+    } catch {
+      // A missing root fails every read the same way it did before.
+      return () => {};
+    }
+    roots.set(cwd, entry);
+  }
+  const held = entry;
+  held.holders++;
+  return () => {
+    if (--held.holders <= 0 && roots.get(cwd) === held) roots.delete(cwd);
+  };
+}
+
 /** Absolute path of a regular file inside the repo, or null for anything a scan must not read: absolute or escaping paths, symlinks (leaf or parent), special files and files over 1 MB. */
 export function safeRepoFile(cwd: string, rel: string): string | null {
   if (!plainRel(rel)) return null;
@@ -19,7 +41,7 @@ export function safeRepoFile(cwd: string, rel: string): string | null {
   try {
     const st = lstatSync(abs);
     if (!st.isFile() || st.size > MAX_FILE_BYTES) return null;
-    const r = relative(realpathSync(cwd), realpathSync(abs));
+    const r = relative(roots.get(cwd)?.real ?? realpathSync.native(cwd), realpathSync.native(abs));
     if (!r || r.startsWith('..') || isAbsolute(r)) return null;
     // lstat only sees the leaf; a symlinked parent folder shows up as a realpath that differs from the request.
     if (!sameRel(r.split(sep).join('/'), rel)) return null;

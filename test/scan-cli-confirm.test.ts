@@ -71,7 +71,7 @@ describe('CONFIRM-01 confirm is human-only, bound to the reviewed digest, and ac
 });
 
 describe('CONFIRM-01 the interactive prompt maps what a person types to the reviewed list', () => {
-  const shown: Proposal[] = [specDraft('AAA-01'), lockDraft('docs/x'), journeyDraft('CUJ-A')].map(stamp);
+  const shown: Proposal[] = [{ ...specDraft('AAA-01'), recommended: true }, lockDraft('docs/x'), journeyDraft('CUJ-A')].map(stamp);
   const [a, b, c] = shown.map((p) => p.id);
 
   it.each([

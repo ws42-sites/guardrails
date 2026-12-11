@@ -9,12 +9,21 @@ import { runCommand } from './run.js';
 const here = dirname(fileURLToPath(import.meta.url));
 export const CLOCK_SHIFT_MODULE = join(here, '..', 'clock-shift.mjs');
 
+// Runners that read NODE_OPTIONS. Anything else (pytest, go test, cargo) never sees the shift.
+const NODE_COMMAND = /\b(node|nodejs|npx|npm|pnpm|yarn|vitest|jest|mocha|tsx|ts-node)\b|\.m?[jt]s\b/;
+
 interface VitestJson { testResults?: { name: string; assertionResults?: { fullName: string; status: string }[] }[] }
 
 function failures(file: string, cwd: string): Set<string> {
   const out = new Set<string>();
   if (!existsSync(file)) return out;
-  const json = JSON.parse(readFileSync(file, 'utf8')) as VitestJson;
+  let json: VitestJson;
+  try {
+    json = JSON.parse(readFileSync(file, 'utf8')) as VitestJson;
+  } catch (e) {
+    // A run cut off by a timeout leaves a partial file; say so under TEST-6 instead of a bare parse error.
+    throw new SyntaxError(`TEST-6 (clock): the vitest JSON report is malformed or truncated, so the shifted and normal runs cannot be compared (${(e as Error).message}).`);
+  }
   for (const r of json.testResults ?? [])
     for (const a of r.assertionResults ?? [])
       if (a.status === 'failed') out.add(`${r.name.replace(`${cwd}/`, '')} > ${a.fullName}`);
@@ -39,6 +48,9 @@ export function checkClock(ctx: CheckContext): CheckOutput {
   };
   try {
     const shifted = run(true, 'shifted');
+    // NODE_OPTIONS only reaches Node, so a pytest/go/cargo command passed without any shift being applied.
+    if (shifted.code === 0 && !NODE_COMMAND.test(command))
+      return { violations: [], metrics: [{ name: 'clockShift', value: 'not-applicable', detail: 'command is not Node-based; the clock shift was not applied' }] };
     if (shifted.code === 0) return { violations: [], metrics: [{ name: 'clockShift', value: 'pass', detail: `+${clockShiftYears}y` }] };
     const normal = run(false, 'normal');
     const v: Violation[] = [];

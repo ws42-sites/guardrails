@@ -7,6 +7,9 @@ import { indexTests } from './tests.js';
 
 const require = createRequire(import.meta.url);
 
+/** Same pattern as guardrails/no-stryker-disable, so a raw-text miss can never hide a comment the rule would report. */
+const STRYKER_TEXT = /stryker\s+disable/i;
+
 const restricted = (items: { selector: string; message: string }[]): Linter.RuleEntry => ['error', ...items.map(({ selector, message }) => ({ selector, message }))];
 
 /** Preference-style findings: reported, never blocking (rule 12 trim). */
@@ -122,7 +125,11 @@ export async function checkLint(ctx: CheckContext, files = listFiles(ctx.cwd)): 
     },
   });
 
-  const results = await eslint.lintFiles([...tests, ...product]);
+  // Product files get only the Stryker-disable rule, which reads comments. Parsing each one in full dominates the run on a
+  // large repo, so only a file whose text can hold the banned comment goes to ESLint (the rule's own pattern, over raw text).
+  const strykerCandidates = product.filter((f) => STRYKER_TEXT.test(readText(ctx.cwd, f)));
+  const targets = [...tests, ...strykerCandidates];
+  const results = targets.length ? await eslint.lintFiles(targets) : [];
   const v: Violation[] = [];
   for (const r of results) {
     const file = r.filePath.slice(ctx.cwd.length + 1).split('\\').join('/');

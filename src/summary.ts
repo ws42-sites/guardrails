@@ -4,6 +4,9 @@ import { addCommand, detect, detectPackageManager, guardrailsDeclared, guardrail
 import { baselineRules, collect, run } from './runner.js';
 import { loadConfig } from './config.js';
 import { ratchet, readBaseline, writeBaseline } from './baseline.js';
+import { unreadableAgentFiles } from './init-json.js';
+import { BRIDGED, bridgedLanguage, ropelineBinary } from './ropeline.js';
+import { listFiles } from './util.js';
 import { ruleInfo } from './rules.js';
 import type { Finding, Report } from './types.js';
 
@@ -42,6 +45,17 @@ export function installRemedy(cwd: string): string | null {
 
 const metric = (r: Report, name: string) => r.metrics.find((m) => m.name === name);
 
+/** One line per language whose tests exist in the repo but are never read, because the optional ropeline reader is not installed. */
+export function unreadTestLines(cwd: string): string[] {
+  if (ropelineBinary() !== null) return [];
+  const counts = new Map<string, number>();
+  for (const f of listFiles(cwd)) {
+    const lang = bridgedLanguage(f);
+    if (lang) counts.set(lang, (counts.get(lang) ?? 0) + 1);
+  }
+  return [...counts].map(([lang, n]) => `- ${n} ${BRIDGED[lang as keyof typeof BRIDGED]} ${lang === 'rust' ? 'file' : 'test file'}${n === 1 ? '' : 's'} not read: the test count above leaves them out until ropeline is installed.`);
+}
+
 /** A crashed checker names a command line and temp paths in its message; say what it means for a person instead. */
 function gapText(f: Finding): string {
   if (f.file === '(knip)') return 'Unused-file check (ARCH-3) could not run; re-run with --no-knip to skip it.';
@@ -60,7 +74,7 @@ function remedyFor(f: Finding, remedies: string[], suggestion: string | null): s
  * Plain-language outcome of a run: what is protected, what is not, and what to do next. `remedies` are
  * edits init could not make safely (TEST-9 wiring in a config it would not guess at).
  */
-export function summarize(report: Report, detection: Detection | undefined, opts: { groups: string[]; remedies?: string[]; install?: string | null }): Summary {
+export function summarize(report: Report, detection: Detection | undefined, opts: { groups: string[]; remedies?: string[]; install?: string | null; cwd?: string }): Summary {
   const remedies = opts.remedies ?? [];
   const live = report.findings.filter((f) => !f.known);
   const tests = Number(metric(report, 'tests')?.value ?? 0);
@@ -72,17 +86,24 @@ export function summarize(report: Report, detection: Detection | undefined, opts
   lines.push(`- Checks that ran: ${opts.groups.join(', ')}.`);
 
   const gaps = live.filter((f) => f.rule === 'CHECK-1').map((f) => `- ${gapText(f)}`);
+  if (opts.cwd) gaps.push(...unreadTestLines(opts.cwd));
+  // Hooks missing from a settings file init could not parse are a real gap, not "nothing to add".
+  const unreadable = opts.cwd ? unreadableAgentFiles(opts.cwd) : [];
+  gaps.push(...unreadable.map((f) => `- ${f} is not valid JSON, so the guardrails hooks were NOT added to it.`));
+  if (detection?.evidence.sourceRoots?.startsWith('no source folder found')) gaps.push('- No source folder was found, so the code tiers match no files: set sourceRoots in guardrails.config.json.');
   const runner = detection?.jsRunner;
   if (runner === 'mocha' || runner === 'node') gaps.push(`- The rule that every test must assert (TEST-9) does not apply to ${RUNNER_NAME[runner]}.`);
   lines.push('', 'What is NOT protected', ...(gaps.length ? gaps : ['- Nothing known.']));
 
   const blocking = live.filter((f) => f.mode === 'block');
-  const fixes = [...(opts.install ? [opts.install] : []), ...new Set(blocking.map((f) => remedyFor(f, remedies, detection?.owner ? null : detection?.ownerSuggestion ?? null)))];
+  const unreadableFixes = unreadable.map((f) => `Fix the JSON in ${f} (no comments or trailing commas), then run guardrails init again to add its hooks.`);
+  const fixes = [...(opts.install ? [opts.install] : []), ...unreadableFixes, ...new Set(blocking.map((f) => remedyFor(f, remedies, detection?.owner ? null : detection?.ownerSuggestion ?? null)))];
   const warnings = live.filter((f) => f.mode === 'warn' && f.rule !== 'CHECK-1').length;
   if (warnings) lines.push('', `${warnings} other warning${warnings === 1 ? '' : 's'}: run "guardrails check" to see them.`);
   // "Ready" is only true when the hooks and CI have something to run.
-  const ready = report.ok && !opts.install;
-  lines.push('', ready ? 'Ready: commit these files.' : report.ok ? `Not ready: ${opts.install} Then commit these files.` : `To finish: ${fixes.join(' ')}`);
+  const ready = report.ok && !opts.install && !unreadable.length;
+  const preReqs = [...(opts.install ? [opts.install] : []), ...unreadableFixes];
+  lines.push('', ready ? 'Ready: commit these files.' : report.ok ? `Not ready: ${preReqs.join(' ')} Then commit these files.` : `To finish: ${fixes.join(' ')}`);
   return { ok: ready, lines, remedies: fixes };
 }
 
@@ -113,7 +134,7 @@ export interface Finished extends Summary { report: Report; baselined: boolean; 
 export async function doctor(opts: { cwd: string; knip?: boolean }): Promise<Finished & { detection: Detection }> {
   const detection = detect(opts.cwd);
   const report = await run({ cwd: opts.cwd, base: null, knip: opts.knip !== false });
-  return { ...summarize(report, detection, { groups: groupsRan(opts.cwd), install: installRemedy(opts.cwd) }), report, baselined: false, notes: [], detection };
+  return { ...summarize(report, detection, { groups: groupsRan(opts.cwd), install: installRemedy(opts.cwd), cwd: opts.cwd }), report, baselined: false, notes: [], detection };
 }
 
 /** After init writes: record the baseline (never as an agent), run every check and explain the outcome. */
@@ -137,6 +158,6 @@ export async function finishInit(opts: FinishOptions): Promise<Finished> {
     }
   }
   const report = await run({ cwd: opts.cwd, base: null, knip });
-  const summary = summarize(report, opts.detection, { groups: groupsRan(opts.cwd), remedies: opts.remedies, install: installRemedy(opts.cwd) });
+  const summary = summarize(report, opts.detection, { groups: groupsRan(opts.cwd), remedies: opts.remedies, install: installRemedy(opts.cwd), cwd: opts.cwd });
   return { ...summary, report, baselined, notes };
 }

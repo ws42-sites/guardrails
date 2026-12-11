@@ -26,13 +26,20 @@ function walk(dir: string, root = dir): string[] {
 export function runHoldout(cwd: string, cfg: GuardrailsConfig, dir: string): { violations: Violation[]; ran: number } {
   const h = cfg.holdout;
   if (!h) return { violations: [violation('HOLD-1', 'guardrails.config.json', 'holdout is not configured.', 'nocfg')], ran: 0 };
-  const src = h.path ? join(dir, h.path) : dir;
+  let src = dir;
+  try { if (h.path) src = joinInside(dir, h.path); } // holdout.path must stay inside the private checkout, even through a link
+  catch (e) { return { violations: [violation('HOLD-1', 'guardrails.config.json', `holdout.path is unsafe: ${(e as Error).message}`, 'unsafepath')], ran: 0 }; }
   if (!existsSync(src)) return { violations: [violation('HOLD-1', '(holdout)', `holdout checkout not found at ${src}.`, 'missing')], ran: 0 };
   const isTest = (f: string) => cfg.tests.globs.some((g) => globToRegex(g).test(f) || globToRegex(g).test(`x/${f}`));
   const files = walk(src);
   const tests = files.filter(isTest);
-  const target = joinInside(cwd, h.target);
-  rmSync(target, { recursive: true, force: true });
+  let target: string;
+  try { target = joinInside(cwd, h.target); }
+  catch (e) { return { violations: [violation('HOLD-1', 'guardrails.config.json', `holdout.target is unsafe: ${(e as Error).message}`, 'unsafetarget')], ran: 0 }; }
+  // The run deletes the target twice, so it may only ever delete a folder this run created. Anything already
+  // there (source, .git, a stale copy) is left alone and the owner is told, because a config can name any path.
+  if (existsSync(target) && (!statSync(target).isDirectory() || readdirSync(target).length > 0))
+    return { violations: [violation('HOLD-1', 'guardrails.config.json', `holdout.target "${h.target}" already exists and is not empty; Guardrails only deletes a folder it created. Point it at a new folder or remove it yourself.`, 'targetexists')], ran: 0 };
   for (const f of files) {
     mkdirSync(dirname(join(target, f)), { recursive: true });
     cpSync(join(src, f), join(target, f));

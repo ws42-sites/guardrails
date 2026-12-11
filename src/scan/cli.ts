@@ -2,7 +2,7 @@ import { createInterface } from 'node:readline/promises';
 import { loadConfig } from '../config.js';
 import { assertHuman } from '../journeys.js';
 import { ConfirmError, confirmProposals } from './confirm.js';
-import { readScan, scanRepo, writeScan } from './index.js';
+import { mdOnly, readScan, scanRepo, writeScan } from './index.js';
 import { explainText, numbered, reviewJson, reviewText } from './review.js';
 import type { Proposal, ScanFile } from './schema.js';
 
@@ -25,7 +25,7 @@ export async function runScan(cwd: string, o: { json?: boolean; all?: boolean })
   try {
     const file = scanRepo(cwd, { all: o.all });
     const { digest } = writeScan(cwd, file);
-    if (o.json) console.log(JSON.stringify(reviewJson(file, digest), null, 2));
+    if (o.json) console.log(JSON.stringify(reviewJson(file, digest, { mdOnly: mdOnly(cwd) }), null, 2));
     else console.log(`${scanSummary(file)}\nNext: npx guardrails proposals (or ask your agent to review them with you)`);
     return 0;
   } catch (e) {
@@ -42,8 +42,8 @@ export function runProposals(cwd: string, o: { json?: boolean; explain?: string;
       return 1;
     }
     if (o.explain) console.log(explainText(saved.file, o.explain));
-    else if (o.json) console.log(JSON.stringify(reviewJson(saved.file, saved.digest, { includeInferred: o.includeInferred }), null, 2));
-    else console.log(reviewText(saved.file, saved.digest, { includeInferred: o.includeInferred }));
+    else if (o.json) console.log(JSON.stringify(reviewJson(saved.file, saved.digest, { includeInferred: o.includeInferred, mdOnly: mdOnly(cwd) }), null, 2));
+    else console.log(reviewText(saved.file, saved.digest, { includeInferred: o.includeInferred, mdOnly: mdOnly(cwd) }));
     return 0;
   } catch (e) {
     console.error(msg(e));
@@ -51,14 +51,15 @@ export function runProposals(cwd: string, o: { json?: boolean; explain?: string;
   }
 }
 
-/** What a person typed at the prompt: Enter = recommended, numbers from the shown list, IDs, or none. */
+/** What a person typed at the prompt: Enter = recommended (or none when nothing is ticked), numbers from the shown list, IDs, or none. */
 export function parseSelection(input: string, shown: Proposal[]): { accept: string[] } | { error: string } {
   const text = input.trim();
-  if (!text) return { accept: ['recommended'] };
+  if (!text) return { accept: shown.some((p) => p.recommended) ? ['recommended'] : [] };
   if (text.toLowerCase() === 'none') return { accept: [] };
   const ids = new Set(shown.map((p) => p.id));
   const out: string[] = [];
-  for (const token of list(text)) {
+  // Commas, spaces or both: people type "1 3" as often as "1,3".
+  for (const token of text.split(/[\s,]+/).filter(Boolean)) {
     if (token === 'recommended' || ids.has(token)) out.push(token);
     else if (/^\d+$/.test(token)) {
       const p = shown[Number(token) - 1];
@@ -81,9 +82,13 @@ export interface ConfirmFlags {
   ask?: (question: string) => Promise<string>;
 }
 
-const PROMPT = 'Accept which? Enter = the recommended items, numbers or IDs separated by commas, or none: ';
+const REJECT_HINT = 'To reject items so they are not proposed again, run: npx guardrails confirm --reject <ids> --digest <digest from npx guardrails proposals>';
+const promptFor = (anyTicked: boolean) =>
+  anyTicked
+    ? 'Accept which? Enter = the recommended items, numbers or IDs separated by commas or spaces, or none: '
+    : 'Nothing is ticked. Type the numbers or IDs to accept, separated by commas or spaces. Enter = none: ';
 
-async function prompt(ask?: ConfirmFlags['ask']): Promise<string> {
+async function prompt(PROMPT: string, ask?: ConfirmFlags['ask']): Promise<string> {
   if (ask) return ask(PROMPT);
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
@@ -107,8 +112,16 @@ export async function runConfirm(cwd: string, f: ConfirmFlags): Promise<number> 
       assertHuman(process.env, 'guardrails confirm');
       const saved = readScan(cwd);
       if (!saved) throw new ConfirmError('No proposals yet. Run npx guardrails scan first.');
-      console.log(reviewText(saved.file, saved.digest));
-      const picked = parseSelection(await prompt(f.ask), numbered(saved.file));
+      const shown = numbered(saved.file);
+      if (!shown.length) {
+        // Nothing can be picked, so asking would only lead to an error.
+        console.log('Nothing to confirm: the saved list is empty. Run npx guardrails scan again if the project changed.');
+        return 0;
+      }
+      console.log(reviewText(saved.file, saved.digest, { mdOnly: mdOnly(cwd) }));
+      console.log();
+      console.log(REJECT_HINT);
+      const picked = parseSelection(await prompt(promptFor(shown.some((p) => p.recommended)), f.ask), shown);
       if ('error' in picked) throw new ConfirmError(`${picked.error} Nothing was changed.`);
       if (!picked.accept.length) {
         console.log('Nothing accepted. Nothing was changed.');

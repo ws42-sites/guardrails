@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { checkLinks } from './links.js';
 import { parseArgs } from 'node:util';
+import { CLI_OPTIONS } from './cli-options.js';
 import { spawnSync } from 'node:child_process';
 import { run } from './runner.js';
 import { toJson, toMarkdown, toText } from './report.js';
@@ -13,6 +14,7 @@ import { auditSuite, byKind, ratchetSuite, readSuiteBaseline, regressions, suite
 import { shardFiles } from './shard.js';
 import { RULES, ruleInfo } from './rules.js';
 import { loadConfig } from './config.js';
+import { mutationGap } from './mutation-gap.js';
 import { readBaseline, ratchet, writeBaseline } from './baseline.js';
 import { collect, baselineRules } from './runner.js';
 import { specMatrix } from './checks/tests.js';
@@ -23,7 +25,7 @@ import { addFlag } from './flags.js';
 import { survivingMutants } from './checks/mutation.js';
 import { protectedOutput, runHookGuard, type Agent } from './hook.js';
 import { runHoldout } from './holdout.js';
-import { addDrafts, approveJourney, assertHuman, draftJourneys, presetDrafts } from './journeys.js';
+import { addDrafts, approveJourney, assertHuman, draftContext, draftJourneys, uploadNotice, presetDrafts } from './journeys.js';
 import { generateTests } from './cuj-generate.js';
 import { runJourneys, scaffoldJourneys } from './cuj-commands.js';
 import { importJourneys } from './journeys-import.js';
@@ -69,7 +71,7 @@ Commands
   journeys scaffold    Create missing Playwright journey config
   journeys run --base-url <url> [--ids CUJ-A,CUJ-B] [--only-enforced]
   journeys list        Journey coverage matrix (journey -> specs -> tests, e2e)
-  journeys draft       Draft up to journeys.draft.max (default 8) unapproved journeys from docs, routes and mocks (LLM if GEMINI_API_KEY/OPENAI_API_KEY; --dry-run previews without any model call)
+  journeys draft       Draft up to journeys.draft.max (default 8) unapproved journeys from routes and mocks; --llm also sends docs to Gemini or OpenAI (needs GEMINI_API_KEY or OPENAI_API_KEY, humans only); --dry-run previews without any model call
   journeys import <file.json> Import journeys from a trusted producer (never approves)
   journeys approve <ID> Approve a journey (humans only; --by <name>)
 
@@ -105,6 +107,9 @@ const SUBCOMMANDS: Record<string, string[]> = {
   telemetry: ['status'], labels: ['plan'], journeys: ['generate-tests', 'scaffold', 'run', 'list', 'draft', 'import', 'approve'],
 };
 
+// Every group runner.ts can select, plus the optional reviewer.
+const ONLY_GROUPS = ['docs', 'runbook', 'ci', 'suite', 'setup', 'tests', 'lint', 'arch', 'gaming', 'flags', 'scope', 'journeys', 'failbase', 'clock', 'mutation', 'languages', 'review'];
+
 function usageError(message: string, command = ''): number {
   console.error(`${message}\nRun "guardrails ${command ? `${command} ` : ''}--help" for usage.`);
   return 2;
@@ -126,19 +131,7 @@ function commandHelp(command: string, subcommand?: string): string {
 function parseCliArgs() {
   return parseArgs({
     allowPositionals: true,
-    options: {
-      out: { type: 'string' }, check: { type: 'boolean' }, 'base-url': { type: 'string' }, ids: { type: 'string' }, 'only-enforced': { type: 'boolean' },
-      sitemap: { type: 'boolean' }, 'require-contact': { type: 'boolean' },
-      base: { type: 'string' }, labels: { type: 'string' }, 'clock-shift': { type: 'boolean' }, mutation: { type: 'boolean' },
-      'no-knip': { type: 'boolean' }, 'no-check': { type: 'boolean' }, only: { type: 'string' }, format: { type: 'string' }, cwd: { type: 'string' },
-      json: { type: 'boolean' }, all: { type: 'boolean' }, explain: { type: 'string' }, 'include-inferred': { type: 'boolean' }, accept: { type: 'string' }, reject: { type: 'string' }, digest: { type: 'string' },
-      owner: { type: 'string' }, force: { type: 'boolean' }, verbose: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
-      lines: { type: 'string' }, file: { type: 'string' }, mutate: { type: 'string' },
-      'fails-on-base': { type: 'boolean' }, specs: { type: 'string' }, agent: { type: 'string' }, dir: { type: 'string' },
-      preset: { type: 'string' }, by: { type: 'string' }, 'dry-run': { type: 'boolean' }, url: { type: 'string' }, require: { type: 'string' }, e2e: { type: 'boolean' }, run: { type: 'string' }, 'update-baseline': { type: 'boolean' }, shard: { type: 'string' }, glob: { type: 'string' },
-      review: { type: 'boolean' }, report: { type: 'string' }, tested: { type: 'string' }, head: { type: 'string' }, overrides: { type: 'string' }, since: { type: 'string' }, pr: { type: 'string' }, issue: { type: 'string' }, rule: { type: 'string' }, label: { type: 'string' }, reason: { type: 'string' },
-      events: { type: 'string' }, comments: { type: 'string' }, cache: { type: 'string' }, failures: { type: 'string' }, 'agent-name': { type: 'string' },
-    },
+    options: CLI_OPTIONS,
   });
 }
 
@@ -156,6 +149,9 @@ export async function main(): Promise<number> {
   const noArguments = ['doctor', 'affected', 'check-tests', 'shard', 'check', 'report', 'review', 'scan', 'proposals', 'confirm', 'baseline', 'specs', 'evaluate', 'mutants', 'hook-guard', 'holdout'];
   if (noArguments.includes(cmd) && arg) return usageError(`Unexpected argument: ${arg}.`, cmd);
   if (['provenance', 'ledger', 'feedback', 'telemetry'].includes(cmd) && !arg) return usageError(`${cmd}: a subcommand is required.`, cmd);
+  // A typo in --only would otherwise skip every group and report PASS, so a required gate could run nothing.
+  const unknownOnly = values.only?.split(',').map((g) => g.trim()).find((g) => !ONLY_GROUPS.includes(g));
+  if (unknownOnly !== undefined) return usageError(`Unknown --only group: "${unknownOnly}". Known groups: ${ONLY_GROUPS.join(', ')}.`, cmd);
   const cwd = values.cwd ?? process.cwd();
   const base = values.base ?? (process.env.GITHUB_BASE_REF ? `origin/${process.env.GITHUB_BASE_REF}` : null);
   const labels = (values.labels ?? process.env.GUARDRAILS_LABELS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -246,9 +242,10 @@ export async function main(): Promise<number> {
         if (notes.detection) for (const line of describeDetection(notes.detection)) say(line);
         for (const f of r.written) say(`would ${r.merged?.includes(f) ? 'edit  ' : 'create'} ${f}`);
         for (const f of r.skipped) say(`would skip   ${f} (exists, nothing to add)`);
+        for (const f of r.unreadable ?? []) say(`would not edit ${f} (not valid JSON, so no hooks would be added; fix it, then run init again)`);
         for (const x of notes.remedies) say(`Manual step: ${x}`);
         say('Dry run: nothing was written.');
-        if (json) console.log(JSON.stringify({ dryRun: true, detection: notes.detection, written: r.written, merged: r.merged ?? [], skipped: r.skipped, remedies: notes.remedies }, null, 2));
+        if (json) console.log(JSON.stringify({ dryRun: true, detection: notes.detection, written: r.written, merged: r.merged ?? [], skipped: r.skipped, unreadable: r.unreadable ?? [], remedies: notes.remedies }, null, 2));
         return 0;
       }
       for (const f of r.written) say(`${r.merged?.includes(f) ? 'merged ' : 'created'} ${f}`);
@@ -260,11 +257,12 @@ export async function main(): Promise<number> {
       for (const f of r.skipped) say(`skipped ${f} (exists, nothing to add; --force to overwrite)`);
       await send('init', { command: 'init', counts: { block: 0, warn: 0 }, durationMs: Date.now() - started }, { cwd });
       if (values['no-check'] || values.preset === 'site') {
+        for (const f of r.unreadable ?? []) say(`not edited ${f} (not valid JSON, so no hooks were added; fix it, then run init again)`);
         for (const x of notes.remedies) say(`Manual step: ${x}`);
         const install = installRemedy(cwd);
         if (install) say(`Next: ${install}`);
         say(`${install ? 'Then' : 'Next'}: add specs to guardrails.config.json, run "guardrails baseline", then "guardrails check".`);
-        if (json) console.log(JSON.stringify({ written: r.written, merged: r.merged ?? [], skipped: r.skipped, remedies: notes.remedies }, null, 2));
+        if (json) console.log(JSON.stringify({ written: r.written, merged: r.merged ?? [], skipped: r.skipped, unreadable: r.unreadable ?? [], remedies: notes.remedies }, null, 2));
         return 0;
       }
       const done = await finishInit({ cwd, detection: notes.detection, remedies: notes.remedies, knip: !values['no-knip'] });
@@ -279,7 +277,9 @@ export async function main(): Promise<number> {
     }
     case 'doctor': {
       const d = await doctor({ cwd, knip: !values['no-knip'] });
-      if (values.format === 'json') console.log(JSON.stringify({ ok: d.ok, detection: d.detection, summary: d.lines, remedies: d.remedies }, null, 2));
+      const gap = mutationGap(cwd, loadConfig(cwd));
+      if (gap) d.lines = [...d.lines, gap];
+      if (values.format === 'json') console.log(JSON.stringify({ ok: d.ok, detection: d.detection, summary: d.lines, remedies: d.remedies, ...(gap ? { mutationEnforced: false } : {}) }, null, 2));
       else console.log([...describeDetection(d.detection), '', ...d.lines].join('\n'));
       return 0;
     }
@@ -459,7 +459,13 @@ export async function main(): Promise<number> {
         return 0;
       }
       if (arg === 'draft') {
-        const r = await draftJourneys(cwd, { dryRun: Boolean(values['dry-run']) });
+        // Docs leave the machine only with --llm: the owner sees what goes where before the model is called.
+        if (values.llm && !values['dry-run']) {
+          assertHuman(process.env, 'guardrails journeys draft --llm');
+          const notice = uploadNotice(draftContext(cwd, loadConfig(cwd)), process.env);
+          if (notice) console.log(notice);
+        }
+        const r = await draftJourneys(cwd, { dryRun: Boolean(values['dry-run']), upload: Boolean(values.llm) });
         if (values['dry-run']) { console.log(JSON.stringify({ via: r.via, drafts: r.drafts }, null, 2)); return 0; }
         assertHuman(process.env, 'guardrails journeys draft (writing)');
         const added = addDrafts(cwd, r.drafts);

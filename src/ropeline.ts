@@ -23,11 +23,14 @@ const TIMEOUT_MS = 120_000;
 /** ropeline leaves out files over this size, as its indexer does. */
 const MAX_FILE_BYTES = 1_000_000;
 
+/** Folders ropeline's walk never enters (capture.rs TEST_SKIP), so a test file under one is silently unread. */
+const SKIPPED_FOLDERS = new Set(['node_modules', '.venv', 'venv', 'vendor', '__pycache__']);
+
 /** The test files ropeline reads, by each runner's own convention (mirrors ropeline's test_language). */
 export function bridgedLanguage(path: string): Bridged | null {
   const name = path.slice(path.lastIndexOf('/') + 1);
   if (name.endsWith('.rs')) return 'rust';
-  if (/^test_.+\.py$|.+_test\.py$/.test(name)) return 'python';
+  if (/^test_.*\.py$|.*_test\.py$/.test(name)) return 'python';
   if (/^[^_.].*_test\.go$/.test(name) && !path.split('/').includes('testdata')) return 'go';
   return null;
 }
@@ -104,8 +107,11 @@ export function runRopeline(bin: string, folder: string): RopelineFile[] {
   const out = execFileSync(node ? process.execPath : bin, [...(node ? [bin] : []), 'tests', folder], {
     encoding: 'utf8', maxBuffer: 256 << 20, timeout: TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const json = JSON.parse(out) as { format?: string; files?: RopelineFile[] };
+  const json = JSON.parse(out) as { format?: string; truncated?: boolean; files?: RopelineFile[] };
   if (json.format !== FORMAT) throw new Error(`ropeline printed format ${String(json.format)}, expected ${FORMAT}`);
+  // Output the binary cut short lists only some of the tests, so counts built from it would look like deletions.
+  // The key is additive: older binaries leave it out.
+  if (json.truncated === true) throw new Error('ropeline output was truncated (too large), so the tests it listed are incomplete');
   return json.files ?? [];
 }
 
@@ -115,7 +121,7 @@ export function runRopeline(bin: string, folder: string): RopelineFile[] {
  */
 function unreadBy(cwd: string, wanted: Set<string>): string[] {
   return [...wanted].filter((f) =>
-    f.split('/').slice(0, -1).some((part) => part.startsWith('.')) || (statSync(join(cwd, f), { throwIfNoEntry: false })?.size ?? 0) > MAX_FILE_BYTES);
+    f.split('/').slice(0, -1).some((part) => part.startsWith('.') || SKIPPED_FOLDERS.has(part)) || (statSync(join(cwd, f), { throwIfNoEntry: false })?.size ?? 0) > MAX_FILE_BYTES);
 }
 
 function collect(files: RopelineFile[], wanted: Set<string>, cfg: GuardrailsConfig, unread: string[]): BridgeRead {
@@ -123,7 +129,9 @@ function collect(files: RopelineFile[], wanted: Set<string>, cfg: GuardrailsConf
   for (const f of unread) {
     const language = bridgedLanguage(f);
     if (language) read.language[f] = language;
-    read.partial[f] = 'not read by ropeline (over 1 MB, or in a dot-folder)';
+    read.partial[f] = f.split('/').slice(0, -1).some((part) => SKIPPED_FOLDERS.has(part) && !part.startsWith('.'))
+      ? 'not read by ropeline (inside a vendor, venv, node_modules or __pycache__ folder)'
+      : 'not read by ropeline (over 1 MB, or in a dot-folder)';
   }
   for (const f of files) {
     const language = bridgedLanguage(f.path);
@@ -161,6 +169,9 @@ export function readBridged(cwd: string, cfg: GuardrailsConfig, files: string[])
     } catch (e) {
       raw = { error: (e as Error).message.split('\n')[0] };
     }
+    // Only the latest read per binary and folder is worth keeping: an edit changes the stamp, so older entries are dead weight.
+    const scope = key.slice(0, key.lastIndexOf('\0') + 1);
+    for (const k of memo.keys()) if (k.startsWith(scope)) memo.delete(k);
     memo.set(key, raw);
   }
   if ('error' in raw) return raw;
@@ -181,17 +192,26 @@ export function readBridgedAt(cwd: string, cfg: GuardrailsConfig, ref: string): 
   try {
     const out = execFileSync('git', ['cat-file', '--batch'], { cwd, input: candidates.map((f) => `${ref}:${f}\n`).join(''), maxBuffer: 1 << 30 });
     let at = 0;
+    const made = new Set<string>();
+    let copied = 0;
     for (const f of candidates) {
       const end = out.indexOf(0x0a, at);
       const header = out.subarray(at, end).toString('utf8').split(' ');
       at = end + 1;
       if (header[1] !== 'blob') continue;
       const size = Number(header[2]);
-      mkdirSync(dirname(join(tmp, f)), { recursive: true });
-      writeFileSync(join(tmp, f), out.subarray(at, at + size));
+      const bytes = out.subarray(at, at + size);
       at += size + 1;
+      // A Rust file with no attribute and no "test" anywhere cannot hold a test, so it is not worth a copy and a parse.
+      if (f.endsWith('.rs') && !bytes.includes('#[') && !bytes.includes('test')) continue;
+      const folder = dirname(join(tmp, f));
+      if (!made.has(folder)) { mkdirSync(folder, { recursive: true }); made.add(folder); }
+      writeFileSync(join(tmp, f), bytes);
+      copied++;
     }
     const wanted = new Set(candidates);
+    // Nothing worth reading at base: skip the binary.
+    if (!copied) return collect([], wanted, cfg, unreadBy(tmp, wanted));
     return collect(runRopeline(bin, tmp), wanted, cfg, unreadBy(tmp, wanted));
   } catch (e) {
     return { error: (e as Error).message.split('\n')[0] };

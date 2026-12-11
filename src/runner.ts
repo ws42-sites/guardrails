@@ -2,7 +2,7 @@ import { review, reviewViolations } from './review/index.js';
 import { loadConfig, ConfigError } from './config.js';
 import { readBaseline, key } from './baseline.js';
 import { RULES, ruleInfo } from './rules.js';
-import type { CheckContext, Finding, JourneyRow, Metric, Mode, Report, Violation } from './types.js';
+import type { CheckContext, CheckOutput, Finding, JourneyRow, Metric, Mode, Report, Violation } from './types.js';
 import { configFromSources } from './config-md.js';
 import { listFiles, mergeBase, showAt, violation } from './util.js';
 import { checkDocs } from './checks/docs.js';
@@ -83,6 +83,14 @@ export function guardFloor(ctx: CheckContext): Record<string, Mode> {
   }
 }
 
+/** A malformed Stryker or vitest report throws from its checker; the run still reports it as a CHECK-1 finding naming the check. */
+function guarded(name: string, fn: () => CheckOutput): CheckOutput {
+  try { return fn(); } catch (e) {
+    if (!(e instanceof SyntaxError || e instanceof TypeError)) throw e;
+    return { violations: [violation('CHECK-1', `(${name})`, `the ${name} check crashed and checked nothing: ${e.message}`, `crash:${name}`)] };
+  }
+}
+
 export async function collect(opts: RunOptions): Promise<{ ctx: CheckContext; violations: Violation[]; metrics: Metric[]; journeys?: JourneyRow[] }> {
   const config = loadConfig(opts.cwd);
   const ctx: CheckContext = {
@@ -97,7 +105,7 @@ export async function collect(opts: RunOptions): Promise<{ ctx: CheckContext; vi
   const outs = [];
   if (want('docs')) outs.push(checkDocs(ctx, files));
   if (want('runbook')) outs.push(checkRunbook(ctx, files));
-  if (want('ci')) outs.push(checkCi(ctx, files));
+  if (want('ci')) outs.push(guarded('ci', () => checkCi(ctx, files)));
   if (want('suite')) outs.push(checkSuite(ctx, files));
   if (want('setup')) outs.push(checkSetup(ctx, files));
   if (want('tests')) outs.push(checkTests(ctx, files));
@@ -108,8 +116,8 @@ export async function collect(opts: RunOptions): Promise<{ ctx: CheckContext; vi
   if (want('scope')) outs.push(checkScope(ctx));
   if (want('journeys')) outs.push(checkJourneys(ctx, files));
   if (want('failbase') && ctx.options.failsOnBase) outs.push(checkFailsOnBase(ctx));
-  if (want('clock') && ctx.options.clockShift) outs.push(checkClock(ctx));
-  if (want('mutation') && ctx.options.mutation) outs.push(checkMutation(ctx));
+  if (want('clock') && ctx.options.clockShift) outs.push(guarded('clock', () => checkClock(ctx)));
+  if (want('mutation') && ctx.options.mutation) outs.push(guarded('mutation', () => checkMutation(ctx)));
   if (want('languages')) outs.push(checkLanguages(ctx, files));
   const metrics = outs.flatMap((o) => o.metrics ?? []);
   return { ctx, violations: [...outs.flatMap((o) => o.violations), ...checkerErrors(config, metrics)], metrics, journeys: outs.find((o) => o.journeys)?.journeys };

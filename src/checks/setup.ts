@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { stripComments } from '../strip-comments.js';
 import type { CheckContext, CheckOutput, Violation } from '../types.js';
+import { validOwner } from '../init.js';
 import { globToRegex, isTestFile, listFiles, readText, violation } from '../util.js';
 
 const VITEST_CONFIGS = /^(vitest|vite)\.config\.(ts|mts|cts|js|mjs|cjs)$|^vitest\.workspace\.(ts|js|mjs)$/;
@@ -85,7 +86,7 @@ function checkAssertionSetup(ctx: CheckContext, files: string[]): Violation[] {
 
 // The template ships this literal; it names nobody, so it must not count as an owner.
 const OWNER_PLACEHOLDER = '@OWNER';
-interface OwnerRule { re: RegExp; owners: number; placeholders: number }
+interface OwnerRule { re: RegExp; owners: number; placeholders: number; invalid: string[] }
 function parseCodeowners(src: string): OwnerRule[] {
   const out: OwnerRule[] = [];
   for (const raw of src.split('\n')) {
@@ -97,8 +98,10 @@ function parseCodeowners(src: string): OwnerRule[] {
     p = p.replace(/^\//, '');
     if (p.endsWith('/')) p += '**';
     else if (!p.includes('*')) p = `${p}{,/**}`;
-    const real = owners.filter((o) => o !== OWNER_PLACEHOLDER).length;
-    out.push({ re: globToRegex(anchored ? p : `**/${p}`), owners: real, placeholders: owners.length - real });
+    const named = owners.filter((o) => o !== OWNER_PLACEHOLDER);
+    // GitHub ignores a token that is not @user, @org/team or an email, so it owns nothing.
+    const real = named.filter(validOwner).length;
+    out.push({ re: globToRegex(anchored ? p : `**/${p}`), owners: real, placeholders: owners.length - named.length, invalid: named.filter((o) => !validOwner(o)) });
   }
   return out;
 }
@@ -112,13 +115,16 @@ function checkCodeowners(ctx: CheckContext, files: string[]): Violation[] {
   const rules = parseCodeowners(readText(ctx.cwd, file));
   const v: Violation[] = [];
   let placeholder = false;
+  const bad = new Set<string>();
   for (const path of required) {
     const last = [...rules].reverse().find((r) => r.re.test(path));
-    if (last && last.owners === 0 && last.placeholders > 0) placeholder = true;
+    if (last && last.owners === 0 && last.invalid.length) last.invalid.forEach((o) => bad.add(o));
+    else if (last && last.owners === 0 && last.placeholders > 0) placeholder = true;
     else if (!last || last.owners === 0) v.push(violation('CFG-2', file, `does not assign an owner to ${path}.`, `path:${path}`));
   }
   // One message per file: the fix is the same wherever the placeholder sits.
   if (placeholder) v.push(violation('CFG-2', file, 'still has the @OWNER placeholder. Run "guardrails init --owner @you" or put a real owner in CODEOWNERS.', 'placeholder'));
+  if (bad.size) v.push(violation('CFG-2', file, `has owner(s) GitHub ignores: ${[...bad].join(', ')}. An owner must be @user, @org/team or an email address.`, `invalid:${[...bad].join(',')}`));
   return v;
 }
 
