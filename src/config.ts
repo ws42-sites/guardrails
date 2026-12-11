@@ -256,6 +256,8 @@ const configSchema = z
         break: z.number().min(0).max(100).default(70),
         timeoutMinutes: z.number().positive().default(15),
         excludedMutations: z.array(z.string()).default([]),
+        /** Static mutants (module-level code) rerun the whole suite each by default, so a schema-heavy file can outlast any CI job. On: each runs only against the tests that ran its code, and one no test ran is skipped. Turning it on is config weakening. */
+        ignoreStatic: z.boolean().default(false),
         /** Files covered by slow integration suites that the Stryker run excludes (GUARDRAILS_MUTATION=1). */
         exclude: globs.default([]),
       })

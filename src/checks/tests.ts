@@ -273,6 +273,7 @@ export function compareConfigs(before: Json, after: Json, path = ''): string[] {
   if (typeof after === 'boolean' && (before === undefined || typeof before === 'boolean')) {
     if (/(^|\.)(enabled|specTests)$/.test(path) && before !== false && after === false) out.push(`${path}: disabled`);
     if (/\.regressionGuard$/.test(path) && after && !before) out.push(`${path}: set (tests may pass on base)`);
+    if (/(^|\.)mutation\.ignoreStatic$/.test(path) && after && !before) out.push(`${path}: set (static mutants no longer run the full suite)`);
     return out;
   }
   if (typeof before === 'number' && typeof after === 'number') {
